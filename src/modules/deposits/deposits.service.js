@@ -258,7 +258,7 @@ export const createDepositRequest = async ({
     );
   }
 
-  if (method.requiresReceiptImage && !String(receiptImage || '').trim()) {
+  if (method.allowReceiptImage !== false && method.requiresReceiptImage && !String(receiptImage || '').trim()) {
     throw new ApiError('طريقة الإيداع هذه تتطلب إرفاق صورة إشعار التحويل', HTTP_STATUS.BAD_REQUEST);
   }
 
@@ -656,14 +656,35 @@ export const createDepositMethod = async (data) => {
   }
 
   const isCustom = data.currencyType === 'OTHER' || data.isCustomCurrency === true;
-  const cleanFields = Array.isArray(data.requiredFields)
-    ? data.requiredFields.map((f) => String(f).trim()).filter(Boolean)
-    : ['رقم العملية / إشعار التحويل'];
+  let customFields = undefined;
+  if (Array.isArray(data.customFields)) {
+    customFields = data.customFields
+      .map((f) => {
+        if (typeof f === 'string') {
+          return { name: f.trim(), required: true };
+        }
+        if (f && typeof f === 'object' && f.name) {
+          return { name: String(f.name).trim(), required: f.required !== false };
+        }
+        return null;
+      })
+      .filter((f) => f && f.name.length > 0);
+  }
+
+  let cleanRequiredFields = undefined;
+  if (customFields !== undefined) {
+    cleanRequiredFields = customFields.filter((f) => f.required).map((f) => f.name);
+  } else if (Array.isArray(data.requiredFields)) {
+    cleanRequiredFields = data.requiredFields.map((f) => String(f).trim()).filter(Boolean);
+  }
 
   const method = await DepositMethod.create({
     ...data,
     key,
-    requiredFields: cleanFields,
+    allowReceiptImage: data.allowReceiptImage !== undefined ? Boolean(data.allowReceiptImage) : true,
+    requiresReceiptImage: Boolean(data.requiresReceiptImage),
+    customFields: customFields !== undefined ? customFields : (cleanRequiredFields || []).map((f) => ({ name: f, required: true })),
+    requiredFields: cleanRequiredFields !== undefined ? cleanRequiredFields : [],
     currencyType: isCustom ? 'OTHER' : (data.currency === 'SYP' ? 'SYP' : 'USD'),
     isCustomCurrency: isCustom,
     currencyUnit: String(data.currencyUnit || '').trim(),
@@ -677,13 +698,34 @@ export const createDepositMethod = async (data) => {
  */
 export const updateDepositMethod = async (id, data) => {
   const isCustom = data.currencyType === 'OTHER' || data.isCustomCurrency === true;
-  const cleanFields = Array.isArray(data.requiredFields)
-    ? data.requiredFields.map((f) => String(f).trim()).filter(Boolean)
-    : undefined;
+  let customFields = undefined;
+  if (Array.isArray(data.customFields)) {
+    customFields = data.customFields
+      .map((f) => {
+        if (typeof f === 'string') {
+          return { name: f.trim(), required: true };
+        }
+        if (f && typeof f === 'object' && f.name) {
+          return { name: String(f.name).trim(), required: f.required !== false };
+        }
+        return null;
+      })
+      .filter((f) => f && f.name.length > 0);
+  }
+
+  let cleanRequiredFields = undefined;
+  if (customFields !== undefined) {
+    cleanRequiredFields = customFields.filter((f) => f.required).map((f) => f.name);
+  } else if (Array.isArray(data.requiredFields)) {
+    cleanRequiredFields = data.requiredFields.map((f) => String(f).trim()).filter(Boolean);
+  }
 
   const updatePayload = {
     ...data,
-    ...(cleanFields !== undefined ? { requiredFields: cleanFields } : {}),
+    ...(data.allowReceiptImage !== undefined ? { allowReceiptImage: Boolean(data.allowReceiptImage) } : {}),
+    ...(data.requiresReceiptImage !== undefined ? { requiresReceiptImage: Boolean(data.requiresReceiptImage) } : {}),
+    ...(customFields !== undefined ? { customFields } : {}),
+    ...(cleanRequiredFields !== undefined ? { requiredFields: cleanRequiredFields } : {}),
     ...(data.currencyType ? {
       currencyType: isCustom ? 'OTHER' : (data.currency === 'SYP' ? 'SYP' : 'USD'),
       isCustomCurrency: isCustom,

@@ -99,6 +99,10 @@ const depositMethodSchema = new mongoose.Schema(
       type: Boolean,
       default: true,
     },
+    allowReceiptImage: {
+      type: Boolean,
+      default: true,
+    },
     requiresReceiptImage: {
       type: Boolean,
       default: false,
@@ -111,6 +115,12 @@ const depositMethodSchema = new mongoose.Schema(
       {
         type: String,
         trim: true,
+      },
+    ],
+    customFields: [
+      {
+        name: { type: String, trim: true },
+        required: { type: Boolean, default: true },
       },
     ],
     order: {
