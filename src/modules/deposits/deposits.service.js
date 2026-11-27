@@ -291,7 +291,7 @@ export const createDepositRequest = async ({
       exchangeRateBuy = rates.buyRate;
       exchangeRateSell = rates.sellRate;
     }
-  } catch (_) {}
+  } catch (_) { }
 
   // Calculate fees & net amount
   const feePercent = Number(method.fee || 0);
@@ -387,8 +387,8 @@ export const createDepositRequest = async ({
     feeAmount,
     sourceCurrency: isCustom ? (method.currencyUnit || method.currency || 'OTHER') : method.currency,
     currencyType: isCustom ? 'OTHER' : (method.currency === 'SYP' ? 'SYP' : 'USD'),
-    currencyUnit: method.currencyUnit || '',
-    ratePerUsd: Number(method.ratePerUsd) || 1,
+    currencyUnit: method.currencyUnit || (method.currency === 'SYP' ? 'ل.س' : (method.currency || '')),
+    ratePerUsd: isCustom ? (Number(method.ratePerUsd) || 1) : appliedRate,
     amountInUsd,
     creditCurrency,
     exchangeRate: appliedRate,
