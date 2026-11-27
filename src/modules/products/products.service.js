@@ -420,7 +420,7 @@ export const syncAllProducts = async () => {
     (bulkResult.modifiedCount || 0) +
     (bulkResult.matchedCount || 0);
 
-  return {
+  const syncResult = {
     totalSynced,
     brandNewCount,
     updatedExistingCount,
@@ -429,6 +429,20 @@ export const syncAllProducts = async () => {
     royaSypCount: swSypList.length,
     brand1CardCount: brand1List.length,
   };
+
+  // Record last sync timestamp in Settings so 24h throttling works accurately
+  try {
+    const { Settings } = await import('../settings/settings.model.js');
+    await Settings.updateOne(
+      { key: 'system_settings' },
+      { $set: { lastCatalogSyncAt: new Date() } },
+      { upsert: true }
+    );
+  } catch (err) {
+    console.warn('[SyncAllProducts] Failed to record lastCatalogSyncAt:', err.message);
+  }
+
+  return syncResult;
 };
 
 // Standalone function to reclassify non-overridden products (excluding items in subfolders or new items)
@@ -461,7 +475,7 @@ export const reclassifyAllProducts = async () => {
 };
 
 
-// 3.1 Background Initializer on Server Startup (Remote sync disabled on startup to preserve bandwidth)
+// 3.1 Background Initializer on Server Startup (with 24h throttling)
 export const autoSyncOnStartup = async () => {
   try {
     console.log('🔄 [Startup] Running lightweight local DB maintenance...');
@@ -480,9 +494,34 @@ export const autoSyncOnStartup = async () => {
         console.log(`✅ [Startup] Cleaned ${customMigrate.modifiedCount} custom products currency to $.`);
       }
     } catch (_) { }
-    console.log('✅ [Startup] Local DB maintenance completed. Remote sync is manual via Admin panel.');
+
+    // Check if 24 hours have passed since last sync
+    await checkAndRunDailySync();
   } catch (err) {
     console.error('❌ [Startup] Maintenance warning:', err.message);
+  }
+};
+
+// Check if 24 hours have elapsed since the last catalog sync and trigger sync if needed
+export const checkAndRunDailySync = async () => {
+  try {
+    const { Settings } = await import('../settings/settings.model.js');
+    const settings = await Settings.findOne({ key: 'system_settings' }).select('lastCatalogSyncAt').lean();
+    const lastSyncTime = settings?.lastCatalogSyncAt ? new Date(settings.lastCatalogSyncAt).getTime() : 0;
+    const now = Date.now();
+    const hoursSinceLast = (now - lastSyncTime) / (1000 * 60 * 60);
+
+    if (!lastSyncTime || hoursSinceLast >= 24) {
+      console.log(`🔄 [DailySync] ${hoursSinceLast >= 24 ? `Passed ${hoursSinceLast.toFixed(1)}h since last sync` : 'First-time sync'}. Starting automated 24h catalog sync...`);
+      const result = await syncAllProducts();
+      console.log('✅ [DailySync] Daily 24h sync completed successfully:', result);
+      return result;
+    } else {
+      console.log(`⏳ [DailySync] Skipped: Catalog was synced ${hoursSinceLast.toFixed(1)} hours ago. Next daily sync in ${(24 - hoursSinceLast).toFixed(1)} hours.`);
+      return { skipped: true, hoursSinceLast, nextSyncInHours: +(24 - hoursSinceLast).toFixed(1) };
+    }
+  } catch (err) {
+    console.warn('⚠️ [DailySync] Daily sync check error:', err.message);
   }
 };
 

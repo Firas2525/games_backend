@@ -124,6 +124,10 @@ const settingsSchema = new mongoose.Schema(
       default: 'https://games-backend-c0h7.onrender.com/download',
       trim: true,
     },
+    lastCatalogSyncAt: {
+      type: Date,
+      default: null,
+    },
   },
   {
     timestamps: true,

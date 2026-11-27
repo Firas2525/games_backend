@@ -22,6 +22,13 @@ const startServer = async () => {
   // Start background order sync worker for real-time order completion
   startBackgroundOrderSyncWorker();
 
+  // Periodic check: triggers daily sync once 24h have elapsed while server stays awake
+  setInterval(() => {
+    import('./modules/products/products.service.js')
+      .then((m) => m.checkAndRunDailySync())
+      .catch((e) => console.warn('[HourlySyncCheck Error]:', e.message));
+  }, 60 * 60 * 1000);
+
   // Zero-Downtime background migration & index optimization
   setTimeout(() => {
     runBannerImagesMigration().catch((e) =>
