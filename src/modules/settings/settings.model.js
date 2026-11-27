@@ -91,14 +91,18 @@ const settingsSchema = new mongoose.Schema(
       default: 'نقوم حالياً ببعض أعمال الصيانة والتحسينات الدورية لنقدم لكم تجربة أفضل وأسرع. سنعود للعمل قريباً جداً، نشكر تفهمكم!',
       trim: true,
     },
+    isUpdateEnabled: {
+      type: Boolean,
+      default: true,
+    },
     appVersion: {
       type: String,
-      default: '1.0.0',
+      default: '1.0.1',
       trim: true,
     },
     appBuildNumber: {
       type: Number,
-      default: 1,
+      default: 2,
     },
     isForceUpdate: {
       type: Boolean,

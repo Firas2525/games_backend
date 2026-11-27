@@ -207,8 +207,9 @@ function compareSemver(v1, v2) {
 
 export const getAppUpdateSettings = async (clientQuery = {}) => {
   const settings = await getSettings();
-  const latestVersion = settings.appVersion || '1.0.0';
-  const latestBuildNumber = Number(settings.appBuildNumber) || 1;
+  const isUpdateEnabled = settings.isUpdateEnabled !== false;
+  const latestVersion = settings.appVersion || '1.0.1';
+  const latestBuildNumber = Number(settings.appBuildNumber) || 2;
   const isForceUpdate = Boolean(settings.isForceUpdate);
   const updateTitle = settings.updateTitle || 'تحديث جديد متوفر 🚀';
   const updateNotes =
@@ -226,13 +227,16 @@ export const getAppUpdateSettings = async (clientQuery = {}) => {
   const clientBuild = parseInt(clientQuery.currentBuildNumber || clientQuery.buildNumber, 10);
 
   let hasUpdate = false;
-  if (!isNaN(clientBuild) && clientBuild > 0) {
-    hasUpdate = latestBuildNumber > clientBuild;
-  } else if (clientVersion) {
-    hasUpdate = compareSemver(latestVersion, clientVersion) > 0;
+  if (isUpdateEnabled) {
+    if (!isNaN(clientBuild) && clientBuild > 0) {
+      hasUpdate = latestBuildNumber > clientBuild;
+    } else if (clientVersion) {
+      hasUpdate = compareSemver(latestVersion, clientVersion) > 0;
+    }
   }
 
   return {
+    isUpdateEnabled,
     hasUpdate,
     isForceUpdate,
     latestVersion,
@@ -247,6 +251,7 @@ export const getAppUpdateSettings = async (clientQuery = {}) => {
 };
 
 export const updateAppUpdateSettings = async ({
+  isUpdateEnabled,
   appVersion,
   appBuildNumber,
   isForceUpdate,
@@ -260,6 +265,7 @@ export const updateAppUpdateSettings = async ({
     settings = new Settings({ key: 'system_settings' });
   }
 
+  if (isUpdateEnabled !== undefined) settings.isUpdateEnabled = Boolean(isUpdateEnabled);
   if (appVersion !== undefined) settings.appVersion = String(appVersion || '').trim();
   if (appBuildNumber !== undefined) settings.appBuildNumber = Number(appBuildNumber) || 1;
   if (isForceUpdate !== undefined) settings.isForceUpdate = Boolean(isForceUpdate);
