@@ -312,7 +312,8 @@ export const syncAllProducts = async () => {
         price: item.price,
         originalPrice: item.originalPrice,
         currency: item.currency,
-        isAvailable: item.isAvailable !== false, // Provider brought it back / available
+        // If admin manually disabled it, KEEP IT DISABLED! Never auto-enable disabled items
+        isAvailable: existing.isVisible === false ? false : (item.isAvailable !== false),
         minCount: item.minCount,
         maxCount: item.maxCount,
         qtyValues: item.qtyValues,
@@ -802,7 +803,9 @@ export const toggleProductVisibility = async (id) => {
     throw new ApiError('Product not found', HTTP_STATUS.NOT_FOUND);
   }
 
-  product.isVisible = !product.isVisible;
+  const newStatus = !(product.isVisible && product.isAvailable);
+  product.isVisible = newStatus;
+  product.isAvailable = newStatus;
   await product.save();
   serverCache.clearAll();
   return product;
@@ -814,15 +817,18 @@ export const bulkUpdateProductsVisibility = async (productIds, isVisible) => {
     throw new ApiError('يرجى تحديد المنتجات المراد تعديل حالتها', HTTP_STATUS.BAD_REQUEST);
   }
 
+  const targetStatus = Boolean(isVisible);
   const result = await Product.updateMany(
     { _id: { $in: productIds } },
-    { $set: { isVisible: Boolean(isVisible) } }
+    { $set: { isVisible: targetStatus, isAvailable: targetStatus } }
   );
+
+  serverCache.clearAll();
 
   return {
     matchedCount: result.matchedCount,
     modifiedCount: result.modifiedCount,
-    isVisible: Boolean(isVisible),
+    isVisible: targetStatus,
   };
 };
 
@@ -898,40 +904,10 @@ export const ensureDefaultCategories = async () => {
   if (count === 0) {
     await Category.insertMany(DEFAULT_MAIN_CATEGORIES);
   }
-  await ensureSubcategoryProductsVisible();
 };
 
-let isAutoRepairDone = false;
 export const ensureSubcategoryProductsVisible = async () => {
-  if (isAutoRepairDone) return;
-  isAutoRepairDone = true;
-  try {
-    // Automatically repair and enable all products organized into subcategories by Admin
-    const result = await Product.updateMany(
-      {
-        $or: [
-          { subCategoryId: { $ne: null } },
-          { isCategoryOverridden: true },
-        ],
-        category: { $ne: 'العناصر الجديدة' },
-        $or: [
-          { isVisible: false },
-          { isVisible: { $exists: false } },
-          { isAvailable: false },
-        ],
-      },
-      {
-        $set: { isVisible: true, isAvailable: true },
-      }
-    );
-
-    if (result.modifiedCount > 0) {
-      console.log(`[Auto-Repair] Successfully enabled ${result.modifiedCount} products organized in subcategories by Admin.`);
-      serverCache.clearAll();
-    }
-  } catch (err) {
-    console.error('ensureSubcategoryProductsVisible error:', err.message);
-  }
+  // Deprecated: Never auto-override admin's manual disabling of products on server restart!
 };
 
 // Helper: Build query filter matching user currency (Lira vs Dollar separation)
