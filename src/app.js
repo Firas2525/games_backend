@@ -1,6 +1,7 @@
 import express from 'express';
 import cors from 'cors';
 import helmet from 'helmet';
+import compression from 'compression';
 import morgan from 'morgan';
 import path from 'path';
 import { fileURLToPath } from 'url';
@@ -33,6 +34,7 @@ const publicPath = path.join(__dirname, '../public');
 // Security and utility middlewares
 app.use(helmet({ contentSecurityPolicy: false }));
 app.use(cors({ origin: '*' })); // Allows Flutter Web, Mobile, and Admin to connect
+app.use(compression());
 app.use(morgan('dev'));
 app.use(express.json({ limit: '50mb' }));
 app.use(express.urlencoded({ extended: true, limit: '50mb' }));
@@ -91,7 +93,7 @@ app.get('/download', async (req, res) => {
         cachedDirectUrl = driveDirect;
         lastSourceUrl = sourceUrl;
         lastResolvedAt = now;
-        return res.redirect(driveDirect);
+        return res.redirect(cachedDirectUrl);
       }
     }
 

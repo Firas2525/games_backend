@@ -461,16 +461,14 @@ export const reclassifyAllProducts = async () => {
 };
 
 
-// 3.1 Background Initializer on Server Startup
+// 3.1 Background Initializer on Server Startup (Remote sync disabled on startup to preserve bandwidth)
 export const autoSyncOnStartup = async () => {
   try {
-    console.log('🔄 [AutoSync] Starting catalog synchronization and categorization...');
+    console.log('🔄 [Startup] Running lightweight local DB maintenance...');
     // Immediate deactivation of Syria Card products
     await deactivateSyriaCardProducts().catch(() => { });
     // Seed legacy admin overrides if present
     await seedLegacyOverrides().catch(() => { });
-    const result = await syncAllProducts();
-    console.log('✅ [AutoSync] Sync completed successfully:', result);
 
     // Ensure custom products display '$' currency instead of internal 'BOTH'
     try {
@@ -479,11 +477,12 @@ export const autoSyncOnStartup = async () => {
         { $set: { currency: '$' } }
       );
       if (customMigrate.modifiedCount > 0) {
-        console.log(`✅ [AutoSync] Cleaned ${customMigrate.modifiedCount} custom products currency to $.`);
+        console.log(`✅ [Startup] Cleaned ${customMigrate.modifiedCount} custom products currency to $.`);
       }
     } catch (_) { }
+    console.log('✅ [Startup] Local DB maintenance completed. Remote sync is manual via Admin panel.');
   } catch (err) {
-    console.error('❌ [AutoSync] Failed on startup:', err.message);
+    console.error('❌ [Startup] Maintenance warning:', err.message);
   }
 };
 
