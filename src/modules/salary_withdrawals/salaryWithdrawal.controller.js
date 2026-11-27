@@ -122,6 +122,7 @@ export const submitSalaryWithdrawal = async (req, res) => {
       quantity: qty,
       unitName: service.unitName || (service.withdrawalType === 'coins' ? 'كوينز' : 'دولار'),
       adminReceiverId: service.adminReceiverId || '',
+      adminFields: Array.isArray(service.adminFields) ? service.adminFields : [],
       withdrawalType: service.withdrawalType || 'coins',
       coinsPerUnit: service.coinsPerUnit || 1000,
       dollarsPerUnit: service.dollarsPerUnit || 1.0,
@@ -201,6 +202,7 @@ export const createSalaryService = async (req, res) => {
       maxQuantity,
       unitName,
       adminReceiverId,
+      adminFields,
       withdrawalType,
       coinsPerUnit,
       dollarsPerUnit,
@@ -217,6 +219,19 @@ export const createSalaryService = async (req, res) => {
       ? requiredFields.map((f) => String(f).trim()).filter(Boolean)
       : [];
 
+    const cleanedAdminFields = Array.isArray(adminFields)
+      ? adminFields
+          .map((f) => ({
+            label: f && f.label ? String(f.label).trim() : '',
+            value: f && f.value ? String(f.value).trim() : '',
+          }))
+          .filter((f) => f.value || f.label)
+      : [];
+
+    const finalReceiverId = cleanedAdminFields.length > 0 && cleanedAdminFields[0].value
+      ? cleanedAdminFields[0].value
+      : (adminReceiverId ? String(adminReceiverId).trim() : '');
+
     const finalUnitName = unitName && unitName.trim() ? unitName.trim() : 'كوينز';
     const finalFee = Math.max(0, Math.min(100, Number(feePercentage) || 0));
 
@@ -228,7 +243,8 @@ export const createSalaryService = async (req, res) => {
       minQuantity: minQuantity !== undefined ? Number(minQuantity) : 1,
       maxQuantity: maxQuantity !== undefined ? Number(maxQuantity) : 10000,
       unitName: finalUnitName,
-      adminReceiverId: adminReceiverId ? String(adminReceiverId).trim() : '',
+      adminReceiverId: finalReceiverId,
+      adminFields: cleanedAdminFields,
       withdrawalType: 'coins',
       coinsPerUnit: Math.max(0.0001, Number(coinsPerUnit) || 1000),
       dollarsPerUnit: Math.max(0.0001, Number(dollarsPerUnit) || 1.0),
@@ -258,6 +274,7 @@ export const updateSalaryService = async (req, res) => {
       maxQuantity,
       unitName,
       adminReceiverId,
+      adminFields,
       withdrawalType,
       coinsPerUnit,
       dollarsPerUnit,
@@ -277,10 +294,19 @@ export const updateSalaryService = async (req, res) => {
     if (requiredFields !== undefined && Array.isArray(requiredFields)) {
       service.requiredFields = requiredFields.map((f) => String(f).trim()).filter(Boolean);
     }
-    if (minQuantity !== undefined) service.minQuantity = Number(minQuantity);
-    if (maxQuantity !== undefined) service.maxQuantity = Number(maxQuantity);
-    if (unitName !== undefined) service.unitName = unitName.trim();
-    if (adminReceiverId !== undefined) service.adminReceiverId = String(adminReceiverId).trim();
+    if (adminFields !== undefined && Array.isArray(adminFields)) {
+      service.adminFields = adminFields
+        .map((f) => ({
+          label: f && f.label ? String(f.label).trim() : '',
+          value: f && f.value ? String(f.value).trim() : '',
+        }))
+        .filter((f) => f.value || f.label);
+      if (service.adminFields.length > 0 && service.adminFields[0].value) {
+        service.adminReceiverId = service.adminFields[0].value;
+      }
+    } else if (adminReceiverId !== undefined) {
+      service.adminReceiverId = String(adminReceiverId).trim();
+    }
     service.withdrawalType = 'coins';
     if (coinsPerUnit !== undefined) service.coinsPerUnit = Math.max(0.0001, Number(coinsPerUnit) || 1000);
     if (dollarsPerUnit !== undefined) service.dollarsPerUnit = Math.max(0.0001, Number(dollarsPerUnit) || 1.0);

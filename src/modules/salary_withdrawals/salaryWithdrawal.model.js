@@ -44,6 +44,13 @@ const salaryServiceSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    // Dynamic admin receiving fields (e.g. USDT BEP-20, eBay account, payment link, etc.)
+    adminFields: [
+      {
+        label: { type: String, trim: true, default: '' },
+        value: { type: String, trim: true, default: '' },
+      },
+    ],
     // Type of withdrawal: 'coins' (points/diamonds/coins) or 'dollars' (direct USD)
     withdrawalType: {
       type: String,
@@ -146,6 +153,12 @@ const salaryWithdrawalRequestSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    adminFields: [
+      {
+        label: { type: String, trim: true, default: '' },
+        value: { type: String, trim: true, default: '' },
+      },
+    ],
     withdrawalType: {
       type: String,
       enum: ['coins', 'dollars'],
