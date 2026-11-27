@@ -108,6 +108,13 @@ export const submitVerificationRequest = async (req, res) => {
     }
     fieldsData = fieldsData && typeof fieldsData === 'object' ? fieldsData : {};
 
+    // Sanitize fieldsData keys to prevent any dot (.) or dollar ($) BSON issues
+    const sanitizedFieldsData = {};
+    for (const [k, v] of Object.entries(fieldsData)) {
+      const cleanKey = k.replace(/\./g, '…').replace(/^\$/, '');
+      sanitizedFieldsData[cleanKey] = typeof v === 'string' ? v.trim() : (v ? String(v).trim() : '');
+    }
+
     // Validate required fields from system settings
     const settings = await getSettings();
     let requiredFields = normalizeFieldsList(settings.verificationRequiredFields);
@@ -119,7 +126,16 @@ export const submitVerificationRequest = async (req, res) => {
 
     for (const field of requiredFields) {
       if (!field.required) continue;
-      const val = fieldsData[field.name] || fieldsData[field.id];
+      const cleanName = field.name.replace(/\./g, '…').replace(/^\$/, '');
+      const cleanId = (field.id || '').replace(/\./g, '…').replace(/^\$/, '');
+      const val =
+        sanitizedFieldsData[cleanName] ||
+        sanitizedFieldsData[field.name] ||
+        sanitizedFieldsData[cleanId] ||
+        sanitizedFieldsData[field.id] ||
+        fieldsData[field.name] ||
+        fieldsData[field.id];
+
       if (!val || typeof val !== 'string' || !val.trim()) {
         return ApiResponse.error(
           res,
@@ -135,7 +151,13 @@ export const submitVerificationRequest = async (req, res) => {
     if (!documentUrl || typeof documentUrl !== 'string' || !documentUrl.trim()) {
       for (const field of requiredFields) {
         if (field.type === 'image') {
-          const imgVal = fieldsData[field.name] || fieldsData[field.id];
+          const cleanName = field.name.replace(/\./g, '…').replace(/^\$/, '');
+          const cleanId = (field.id || '').replace(/\./g, '…').replace(/^\$/, '');
+          const imgVal =
+            sanitizedFieldsData[cleanName] ||
+            sanitizedFieldsData[field.name] ||
+            sanitizedFieldsData[cleanId] ||
+            sanitizedFieldsData[field.id];
           if (imgVal && typeof imgVal === 'string' && imgVal.trim()) {
             documentUrl = imgVal.trim();
             break;
@@ -188,7 +210,7 @@ export const submitVerificationRequest = async (req, res) => {
       userPhone: user.phone || '',
       userCode: user.userCode || (user._id ? user._id.toString().slice(-6) : ''),
       documentUrl: documentUrl.trim(),
-      fieldsData,
+      fieldsData: sanitizedFieldsData,
       notes: notes ? String(notes).trim() : '',
       status: 'pending',
     });

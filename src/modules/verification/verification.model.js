@@ -34,8 +34,7 @@ const verificationRequestSchema = new mongoose.Schema(
       trim: true,
     },
     fieldsData: {
-      type: Map,
-      of: String,
+      type: mongoose.Schema.Types.Mixed,
       default: {},
     },
     notes: {

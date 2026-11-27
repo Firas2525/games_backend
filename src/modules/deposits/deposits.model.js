@@ -99,8 +99,7 @@ const depositSchema = new mongoose.Schema(
       index: true,
     },
     fieldsData: {
-      type: Map,
-      of: String,
+      type: mongoose.Schema.Types.Mixed,
       default: {},
     },
     note: {

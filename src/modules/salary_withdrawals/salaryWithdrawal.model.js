@@ -202,8 +202,7 @@ const salaryWithdrawalRequestSchema = new mongoose.Schema(
       default: null,
     },
     fieldsData: {
-      type: Map,
-      of: String,
+      type: mongoose.Schema.Types.Mixed,
       default: {},
     },
     status: {

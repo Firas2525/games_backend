@@ -364,6 +364,13 @@ export const createDepositRequest = async ({
     depositId = Math.floor(1000000 + Math.random() * 9000000).toString();
   }
 
+  // Sanitize submittedFields keys (replace dots with unicode ellipsis to prevent BSON issues)
+  const sanitizedDepositFields = {};
+  for (const [k, v] of Object.entries(submittedFields)) {
+    const cleanKey = k.replace(/\./g, '…').replace(/^\$/, '');
+    sanitizedDepositFields[cleanKey] = v;
+  }
+
   // Create deposit record with 'pending' status
   const deposit = await Deposit.create({
     depositId,
@@ -386,7 +393,7 @@ export const createDepositRequest = async ({
     creditCurrency,
     exchangeRate: appliedRate,
     operationNumber: cleanOperation,
-    fieldsData: submittedFields,
+    fieldsData: sanitizedDepositFields,
     note: String(note || '').trim(),
     receiptImage: String(receiptImage || '').trim(),
     status: 'pending',
