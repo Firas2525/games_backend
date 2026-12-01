@@ -1533,8 +1533,9 @@ export const getSubCategories = async (
     const isCustom = p.source === 'custom';
     const effectiveProfit = resolveProductProfitPercentage(p, globalProfitPercentage, catMap, subCatMap, userCustomProfit);
     const regularSellingPrice = Number(p.sellingPrice && p.sellingPrice > 0 ? p.sellingPrice : (p.price || 0));
+    const hasExplicitCustomCost = isCustom && p.originalPrice !== undefined && p.originalPrice !== null;
     let baseCost = Number(p.originalPrice || 0);
-    if (baseCost <= 0) {
+    if (!hasExplicitCustomCost && baseCost <= 0) {
       if (effectiveProfit > 0 && regularSellingPrice > 0) {
         baseCost = Number((regularSellingPrice / (1 + effectiveProfit / 100)).toFixed(4));
       } else {
@@ -1565,6 +1566,7 @@ export const getSubCategories = async (
       finalUnitPrice = Math.min(priceBeforeDiscount, Math.max(discounted, floorPrice));
     }
     p.price = finalUnitPrice;
+    p.sellingPrice = finalUnitPrice;
     const isDiscountApplied = finalUnitPrice < priceBeforeDiscount;
     p.priceBeforeDiscount = isDiscountApplied ? priceBeforeDiscount : null;
     p.discountPercent = isDiscountApplied ? discountPercent : 0;
@@ -1572,14 +1574,14 @@ export const getSubCategories = async (
     if (isUserSyp) {
       if (p.source === 'custom' && (p.currency === '$' || p.currency === 'USD' || !p.currency || p.currency === 'BOTH' || p.currency === 'ALL')) {
         p.price = Math.round((p.price || 0) * exchangeRate);
-        if (p.sellingPrice) p.sellingPrice = Math.round(p.sellingPrice * exchangeRate);
+        p.sellingPrice = p.price;
         if (p.originalPrice) p.originalPrice = Math.round(p.originalPrice * exchangeRate);
       }
       p.currency = 'ل.س';
     } else {
       if (p.source === 'custom' && (p.currency === 'ل.س' || p.currency === 'SYP')) {
         p.price = exchangeRate > 0 ? Number(((p.price || 0) / exchangeRate).toFixed(2)) : p.price;
-        if (p.sellingPrice) p.sellingPrice = exchangeRate > 0 ? Number((p.sellingPrice / exchangeRate).toFixed(2)) : p.sellingPrice;
+        p.sellingPrice = p.price;
         if (p.originalPrice) p.originalPrice = exchangeRate > 0 ? Number((p.originalPrice / exchangeRate).toFixed(2)) : p.originalPrice;
       }
       p.currency = '$';
@@ -2077,8 +2079,9 @@ export const getUserProducts = async (query = {}, userCurrency = null, userCusto
     const isCustom = doc.source === 'custom';
     const effectiveProfit = resolveProductProfitPercentage(doc, globalProfitPercentage, catMap, subCatMap, userCustomProfit);
     const regularSellingPrice = Number(doc.sellingPrice && doc.sellingPrice > 0 ? doc.sellingPrice : (doc.price || 0));
+    const hasExplicitCustomCost = isCustom && doc.originalPrice !== undefined && doc.originalPrice !== null;
     let baseCost = Number(doc.originalPrice || 0);
-    if (baseCost <= 0) {
+    if (!hasExplicitCustomCost && baseCost <= 0) {
       if (effectiveProfit > 0 && regularSellingPrice > 0) {
         baseCost = Number((regularSellingPrice / (1 + effectiveProfit / 100)).toFixed(4));
       } else {
@@ -2142,6 +2145,8 @@ export const getUserProducts = async (query = {}, userCurrency = null, userCusto
       id: doc._id ? doc._id.toString() : doc.id,
       currency: finalCurrency,
       costPrice: convertedCost,
+      originalPrice: convertedCost,
+      sellingPrice: convertedFinalPrice,
       price: convertedFinalPrice,
       priceBeforeDiscount: isDiscountApplied ? convertedPriceBeforeDiscount : null,
       discountPercent: isDiscountApplied ? discountPercent : 0,
@@ -2552,8 +2557,9 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   // 3. Fallback for stored products (custom products)
   const isCustom = product.source === 'custom';
   const regularSellingPrice = Number(product.sellingPrice && product.sellingPrice > 0 ? product.sellingPrice : (product.price || 0));
+  const hasExplicitCustomCost = isCustom && product.originalPrice !== undefined && product.originalPrice !== null;
   let fallbackBaseCost = Number(product.originalPrice || 0);
-  if (fallbackBaseCost <= 0) {
+  if (!hasExplicitCustomCost && fallbackBaseCost <= 0) {
     if (profitPercentage > 0 && regularSellingPrice > 0) {
       fallbackBaseCost = Number((regularSellingPrice / (1 + profitPercentage / 100)).toFixed(4));
     } else {
@@ -2650,6 +2656,9 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
       ...(product.toObject ? product.toObject() : product),
       currency: resolvedCustomCurrency,
       price: customUserPrice,
+      sellingPrice: customUserPrice,
+      originalPrice: customBaseCost,
+      costPrice: customBaseCost,
       priceBeforeDiscount: isDiscountApplied ? customPriceBefore : null,
       discountPercent: isDiscountApplied ? discountPercent : 0,
       minCount: fallbackCounts.minCount,
@@ -2657,6 +2666,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
       qtyValues: fallbackCounts.qtyValues,
     },
     source: product.source,
+    exchangeRate,
     providerRawPayload: product.rawPayload || null,
     packages: [
       {
@@ -2666,6 +2676,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         fullName: product.name,
         description: product.category,
         price: customUserPrice,
+        sellingPrice: customUserPrice,
         priceBeforeDiscount: isDiscountApplied ? customPriceBefore : null,
         discountPercent: isDiscountApplied ? discountPercent : 0,
         costPrice: customBaseCost,

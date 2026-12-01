@@ -5,7 +5,7 @@ import { Transaction } from '../users/transactions.model.js';
 import { Product } from '../products/products.model.js';
 import { Category } from '../products/categories.model.js';
 import { SubCategory } from '../products/subcategories.model.js';
-import { getSettings } from '../settings/settings.service.js';
+import { getSettings, getEffectiveExchangeRates } from '../settings/settings.service.js';
 import { ApiError } from '../../utils/apiError.js';
 import { HTTP_STATUS } from '../../constants/httpStatusCodes.js';
 import { sendAdminNotification, sendDirectUserNotification } from '../../config/firebaseAdmin.js';
@@ -381,7 +381,8 @@ export const executePurchase = async ({
   }
 
   // Convert custom product currency between USD and SYP when user's wallet currency differs
-  const exchangeRate = Number(settings.exchangeRateUsdToSyp) || 15000;
+  // Uses exact same effective sellRate as product listing & product details endpoints!
+  const exchangeRate = getEffectiveExchangeRates(settings).sellRate;
   let exchangeAdjustedCost = baseCost;
   if (isUserSyp && isCustom && !isProductSyp) {
     exchangeAdjustedCost = Math.round(baseCost * exchangeRate);
