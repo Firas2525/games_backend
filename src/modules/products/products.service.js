@@ -686,7 +686,11 @@ export const getAdminProducts = async (query = {}) => {
 
   const mappedProducts = products.map((p) => {
     const isCustom = p.source === 'custom';
-    const baseCost = p.originalPrice && p.originalPrice > 0 ? p.originalPrice : (p.price || 0);
+    const hasExplicitCustomCost =
+      isCustom && p.originalPrice !== undefined && p.originalPrice !== null;
+    const baseCost = hasExplicitCustomCost
+      ? Number(p.originalPrice)
+      : (p.originalPrice && p.originalPrice > 0 ? p.originalPrice : (p.price || 0));
     const effectiveProfit = resolveProductProfitPercentage(p, globalProfitPercentage, catMap, subCatMap);
     const calculatedPrice = isCustom
       ? calcSmartPrice(p.sellingPrice && p.sellingPrice > 0 ? p.sellingPrice : (p.price || baseCost))
@@ -1580,9 +1584,9 @@ export const getSubCategories = async (
       p.currency = 'ل.س';
     } else {
       if (p.source === 'custom' && (p.currency === 'ل.س' || p.currency === 'SYP')) {
-        p.price = exchangeRate > 0 ? Number(((p.price || 0) / exchangeRate).toFixed(2)) : p.price;
+        p.price = exchangeRate > 0 ? calcSmartPrice((p.price || 0) / exchangeRate) : p.price;
         p.sellingPrice = p.price;
-        if (p.originalPrice) p.originalPrice = exchangeRate > 0 ? Number((p.originalPrice / exchangeRate).toFixed(2)) : p.originalPrice;
+        if (p.originalPrice) p.originalPrice = exchangeRate > 0 ? calcSmartPrice(p.originalPrice / exchangeRate) : p.originalPrice;
       }
       p.currency = '$';
     }
@@ -2134,9 +2138,9 @@ export const getUserProducts = async (query = {}, userCurrency = null, userCusto
     } else {
       finalCurrency = '$';
       if (isCustom && (doc.currency === 'ل.س' || doc.currency === 'SYP')) {
-        convertedCost = exchangeRate > 0 ? Number((baseCost / exchangeRate).toFixed(2)) : baseCost;
-        convertedPriceBeforeDiscount = exchangeRate > 0 ? Number((priceBeforeDiscount / exchangeRate).toFixed(2)) : priceBeforeDiscount;
-        convertedFinalPrice = exchangeRate > 0 ? Number((finalPrice / exchangeRate).toFixed(2)) : finalPrice;
+        convertedCost = exchangeRate > 0 ? calcSmartPrice(baseCost / exchangeRate) : baseCost;
+        convertedPriceBeforeDiscount = exchangeRate > 0 ? calcSmartPrice(priceBeforeDiscount / exchangeRate) : priceBeforeDiscount;
+        convertedFinalPrice = exchangeRate > 0 ? calcSmartPrice(finalPrice / exchangeRate) : finalPrice;
       }
     }
 
@@ -2610,9 +2614,9 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   } else {
     resolvedCustomCurrency = '$';
     if (isCustom && (product.currency === 'ل.س' || product.currency === 'SYP')) {
-      customBaseCost = exchangeRate > 0 ? Number((fallbackBaseCost / exchangeRate).toFixed(2)) : fallbackBaseCost;
-      customPriceBefore = exchangeRate > 0 ? Number((fallbackPriceBeforeDiscount / exchangeRate).toFixed(2)) : fallbackPriceBeforeDiscount;
-      customUserPrice = exchangeRate > 0 ? Number((fallbackUserPrice / exchangeRate).toFixed(2)) : fallbackUserPrice;
+      customBaseCost = exchangeRate > 0 ? calcSmartPrice(fallbackBaseCost / exchangeRate) : fallbackBaseCost;
+      customPriceBefore = exchangeRate > 0 ? calcSmartPrice(fallbackPriceBeforeDiscount / exchangeRate) : fallbackPriceBeforeDiscount;
+      customUserPrice = exchangeRate > 0 ? calcSmartPrice(fallbackUserPrice / exchangeRate) : fallbackUserPrice;
     }
   }
 
@@ -2801,7 +2805,8 @@ export const createCustomProduct = async (data) => {
   const boolIsExchange = Boolean(isExchange);
   const parsedUnitsPerDollar = Number(unitsPerDollar) > 0 ? Number(unitsPerDollar) : 1;
   const unitPriceFromRate = boolIsExchange ? Number((1 / parsedUnitsPerDollar).toFixed(8)) : 0;
-  const resolvedCost = (cost <= 0 && boolIsExchange) ? unitPriceFromRate : cost;
+  const hasExplicitCost = originalPrice !== undefined && originalPrice !== null && String(originalPrice).trim() !== '';
+  const resolvedCost = (!hasExplicitCost && boolIsExchange) ? unitPriceFromRate : cost;
   const resolvedSellingPrice = (finalSellingPrice <= 0 && boolIsExchange) ? unitPriceFromRate : finalSellingPrice;
 
   const trimmedCategory = category.trim();

@@ -383,15 +383,21 @@ export const executePurchase = async ({
   // Convert custom product currency between USD and SYP when user's wallet currency differs
   // Uses exact same effective sellRate as product listing & product details endpoints!
   const exchangeRate = getEffectiveExchangeRates(settings).sellRate;
+  const smartRound = (v) => {
+    const n = Number(v) || 0;
+    if (n <= 0) return 0;
+    return n >= 1 ? Number(n.toFixed(4)) : Number(n.toFixed(8));
+  };
   let exchangeAdjustedCost = baseCost;
   if (isUserSyp && isCustom && !isProductSyp) {
-    exchangeAdjustedCost = Math.round(baseCost * exchangeRate);
+    // Keep decimal precision for sub-$1 per-unit items (e.g. exchange units) before multiplying by quantity
+    exchangeAdjustedCost = baseCost >= 1 ? Math.round(baseCost * exchangeRate) : Number((baseCost * exchangeRate).toFixed(4));
     baseCost = exchangeAdjustedCost;
-    priceBeforeDiscount = Math.round(priceBeforeDiscount * exchangeRate);
+    priceBeforeDiscount = priceBeforeDiscount >= 1 ? Math.round(priceBeforeDiscount * exchangeRate) : Number((priceBeforeDiscount * exchangeRate).toFixed(4));
   } else if (!isUserSyp && isCustom && isProductSyp && exchangeRate > 0) {
-    exchangeAdjustedCost = Number((baseCost / exchangeRate).toFixed(4));
+    exchangeAdjustedCost = smartRound(baseCost / exchangeRate);
     baseCost = exchangeAdjustedCost;
-    priceBeforeDiscount = Number((priceBeforeDiscount / exchangeRate).toFixed(4));
+    priceBeforeDiscount = smartRound(priceBeforeDiscount / exchangeRate);
   }
 
   const minProfitFloor = hasCustomUserProfit ? 0.4 : 0;
@@ -473,8 +479,12 @@ export const executePurchase = async ({
       );
     }
   }
-  let totalUserPrice = Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
-  let totalCost = Number((unitCost * validQuantity).toFixed(4));
+  let totalUserPrice = isUserSyp
+    ? Math.round(resolvedUnitSellingPrice * validQuantity)
+    : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
+  let totalCost = isUserSyp
+    ? Math.round(unitCost * validQuantity)
+    : Number((unitCost * validQuantity).toFixed(4));
 
   // Exchange / Drain product (منتج تصريف)
   const isExchangeProduct = Boolean(activeItem?.isExchange ?? product?.isExchange);
@@ -482,21 +492,44 @@ export const executePurchase = async ({
   const exchangeUnitName = (activeItem?.exchangeUnitName || product?.exchangeUnitName || 'وحدة').trim();
 
   if (isExchangeProduct && unitsPerDollar > 0) {
-    const usdAmount = validQuantity / unitsPerDollar;
-    const costRatio =
-      resolvedUnitSellingPrice > 0 && unitCost >= 0 && unitCost < resolvedUnitSellingPrice
-        ? unitCost / resolvedUnitSellingPrice
-        : 1;
-    if (isUserSyp) {
-      totalUserPrice = Math.round(usdAmount * exchangeRate);
-      totalCost = Math.round(totalUserPrice * costRatio);
+    const exactRateUsdTotal = validQuantity / unitsPerDollar;
+    const exactRateTotal = isUserSyp
+      ? Math.round(exactRateUsdTotal * exchangeRate)
+      : Number(exactRateUsdTotal.toFixed(4));
+    const rateUnitUsd = 1 / unitsPerDollar;
+    const rateUnitInUserCurr = isUserSyp ? rateUnitUsd * exchangeRate : rateUnitUsd;
+    const unitTolerance = isUserSyp ? Math.max(0.5, 0.00002 * exchangeRate) : 0.00002;
+
+    // Respect admin's explicit sellingPrice when it differs from 1/unitsPerDollar;
+    // otherwise use exact division (validQuantity / unitsPerDollar) to avoid 6-decimal rounding drift.
+    if (resolvedUnitSellingPrice > 0 && Math.abs(resolvedUnitSellingPrice - rateUnitInUserCurr) > unitTolerance) {
+      totalUserPrice = isUserSyp
+        ? Math.round(resolvedUnitSellingPrice * validQuantity)
+        : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
     } else {
-      totalUserPrice = Number(usdAmount.toFixed(4));
-      totalCost = Number((totalUserPrice * costRatio).toFixed(4));
+      totalUserPrice = exactRateTotal;
     }
+
+    // Always calculate real totalCost from admin's explicit originalPrice (unitCost) — NEVER force it equal to totalUserPrice!
+    if (hasExplicitCustomCost && unitCost >= 0) {
+      if (unitCost === 0) {
+        totalCost = 0;
+      } else if (Math.abs(unitCost - rateUnitInUserCurr) <= unitTolerance) {
+        totalCost = exactRateTotal;
+      } else {
+        totalCost = isUserSyp
+          ? Math.round(unitCost * validQuantity)
+          : Number((unitCost * validQuantity).toFixed(4));
+      }
+    } else {
+      totalCost = exactRateTotal;
+    }
+
     finalProductName = `${finalProductName} (${validQuantity} ${exchangeUnitName})`;
   }
-  const profit = Number(Math.max(0, totalUserPrice - totalCost).toFixed(4));
+  const profit = isUserSyp
+    ? Math.max(0, Math.round(totalUserPrice - totalCost))
+    : Number(Math.max(0, totalUserPrice - totalCost).toFixed(4));
   const actualProfitPercentage = totalCost > 0
     ? Number((((totalUserPrice - totalCost) / totalCost) * 100).toFixed(2))
     : profitPercentage;
@@ -1122,7 +1155,7 @@ const parseGmt3DateRange = (rawStart, rawEnd) => {
   return { start, end };
 };
 
-const resolveAndRepairCustomOrderFinancials = (o, ordersToBackfill = []) => {
+const resolveAndRepairCustomOrderFinancials = (o, ordersToBackfill = [], fallbackProduct = null) => {
   const userPrice = Number(o.userPrice ?? o.priceCharged ?? o.price ?? 0);
   let costPrice = Number(o.costPrice ?? o.originalPrice ?? 0);
   const isFailedOrCancelled =
@@ -1151,23 +1184,49 @@ const resolveAndRepairCustomOrderFinancials = (o, ordersToBackfill = []) => {
     return { userPrice, costPrice, profit };
   }
 
-  // Case 2: Custom order had wrong costPrice == userPrice (e.g. from legacy exchangeRate/0-cost bug)
-  // Derive real costPrice & profit from the linked Product's originalPrice vs sellingPrice
+  // Case 2: Custom order had wrong costPrice == userPrice (e.g. from legacy exchangeRate/0-cost/exchange bug)
+  // Derive real costPrice & profit from the linked Product's originalPrice vs sellingPrice (or direct unit cost)
   const isCustomOrder =
     o.source === 'custom' ||
     o.providerPayload?.isManual === true ||
     o.providerPayload?.provider === 'مزودي الخاص';
-  const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+  const prod =
+    (o.productId && typeof o.productId === 'object' ? o.productId : null) ||
+    fallbackProduct;
 
   if (isCustomOrder && prod && userPrice > 0) {
+    const qty = Math.max(1, Number(o.quantity) || 1);
+    const prodCurr = String(prod.currency || '$').toUpperCase();
+    const isProdSyp = prodCurr === 'SYP' || prodCurr === 'ل.س';
+    const sameCurrency = isSyp === isProdSyp;
+
     const prodSelling = Number(
       (prod.sellingPrice > 0 ? prod.sellingPrice : null) ??
       (prod.price > 0 ? prod.price : null) ??
+      (prod.isExchange && Number(prod.unitsPerDollar) > 0 ? 1 / Number(prod.unitsPerDollar) : null) ??
       0
     );
     const hasProdCost = prod.originalPrice !== undefined && prod.originalPrice !== null;
     const prodCost = hasProdCost ? Number(prod.originalPrice) : prodSelling;
 
+    // Prefer exact direct unit cost when currencies match and prodCost * qty < userPrice
+    if (sameCurrency && hasProdCost && prodCost >= 0) {
+      const directCost = isSyp
+        ? Math.round(prodCost * qty)
+        : Number((prodCost * qty).toFixed(4));
+      if (directCost < userPrice) {
+        costPrice = directCost;
+        profit = isSyp
+          ? Math.max(0, Math.round(userPrice - costPrice))
+          : Number(Math.max(0, userPrice - costPrice).toFixed(4));
+        if (o._id && profit > 0) {
+          ordersToBackfill.push({ _id: o._id, costPrice, profit });
+        }
+        return { userPrice, costPrice, profit };
+      }
+    }
+
+    // Cross-currency or fallback ratio calculation using product's cost/selling ratio
     if (prodSelling > 0 && prodCost >= 0 && prodSelling > prodCost) {
       const ratio = prodCost / prodSelling;
       costPrice = isSyp
@@ -1333,7 +1392,7 @@ export const getAllOrdersAdmin = async (query = {}) => {
   // Direct, lean query using indexed sort - returns in ~10-30ms
   const orders = await Order.find(filter)
     .populate('userId', 'name email phone avatar balance currency userCode')
-    .populate('productId', 'originalPrice sellingPrice price currency source')
+    .populate('productId', 'name originalPrice sellingPrice price currency source isExchange unitsPerDollar')
     .sort({ createdAt: -1 })
     .skip(skip)
     .limit(limit)
@@ -1885,7 +1944,7 @@ export const getCustomOrdersAdmin = async (query = {}) => {
       .populate('userId', 'name email phone balance currency accountNumber')
       .populate(
         'productId',
-        'name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName originalPrice sellingPrice price currency source'
+        'name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName originalPrice sellingPrice price currency source isExchange unitsPerDollar'
       )
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -1898,10 +1957,39 @@ export const getCustomOrdersAdmin = async (query = {}) => {
     ]),
   ]);
 
+  // Fallback map by normalized name for any legacy custom order whose productId is null/deleted
+  const hasUnlinkedOrder = orders.some((o) => !o.productId || typeof o.productId !== 'object');
+  const customProdByName = new Map();
+  if (hasUnlinkedOrder) {
+    const customProds = await Product.find({ source: 'custom' })
+      .select('name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName originalPrice sellingPrice price currency source isExchange unitsPerDollar')
+      .lean();
+    for (const cp of customProds) {
+      const k1 = String(cp.name || '').trim().toLowerCase();
+      if (k1) customProdByName.set(k1, cp);
+      const k2 = String(cp.customName || '').trim().toLowerCase();
+      if (k2) customProdByName.set(k2, cp);
+    }
+  }
+
+  const getFallbackProd = (o) => {
+    if (o.productId && typeof o.productId === 'object') return o.productId;
+    const rawName = String(o.productName || '').trim().toLowerCase();
+    if (!rawName) return null;
+    if (customProdByName.has(rawName)) return customProdByName.get(rawName);
+    // Strip exchange suffix like " (500 ليرة سورية)" when matching
+    const baseName = rawName.replace(/\s*\([^)]*\)\s*$/, '').trim();
+    if (baseName && customProdByName.has(baseName)) return customProdByName.get(baseName);
+    for (const [k, v] of customProdByName.entries()) {
+      if (rawName.startsWith(k)) return v;
+    }
+    return null;
+  };
+
   // Batch-load SubCategory images for any order still missing a direct image
   const missingSubCatIds = new Set();
   for (const o of orders) {
-    const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+    const prod = getFallbackProd(o);
     const directImg =
       o.image ||
       (prod?.isImageOverridden && prod?.customImage) ||
@@ -1945,7 +2033,7 @@ export const getCustomOrdersAdmin = async (query = {}) => {
 
   const customOrdersToBackfill = [];
   const formattedOrders = orders.map((o) => {
-    const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+    const prod = getFallbackProd(o);
     const resolvedName =
       (o.productName && String(o.productName).trim()) ||
       (prod?.isNameOverridden && prod?.customName) ||
@@ -1975,10 +2063,33 @@ export const getCustomOrdersAdmin = async (query = {}) => {
     const resolvedAdminNote =
       o.adminNote || o.providerResponse?.adminNote || '';
 
-    const fin = resolveAndRepairCustomOrderFinancials(o, customOrdersToBackfill);
+    const fin = resolveAndRepairCustomOrderFinancials(o, customOrdersToBackfill, prod);
     const resolvedUserPrice = fin.userPrice;
     const resolvedCostPrice = fin.costPrice;
     const resolvedProfit = fin.profit;
+
+    if (
+      resolvedProfit <= 0 &&
+      o.status !== 'failed' &&
+      o.status !== 'cancelled' &&
+      o.refunded !== true
+    ) {
+      console.log('[CUSTOM ORDER ZERO PROFIT]:', {
+        orderId: o.orderId,
+        productName: resolvedName,
+        quantity: o.quantity,
+        userPrice: resolvedUserPrice,
+        costPrice: resolvedCostPrice,
+        currency: o.currency,
+        hasProd: Boolean(prod),
+        prodOriginalPrice: prod?.originalPrice,
+        prodSellingPrice: prod?.sellingPrice,
+        prodPrice: prod?.price,
+        prodCurrency: prod?.currency,
+        isExchange: prod?.isExchange,
+        unitsPerDollar: prod?.unitsPerDollar,
+      });
+    }
 
     return {
       ...o,
