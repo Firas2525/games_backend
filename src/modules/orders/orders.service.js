@@ -179,9 +179,36 @@ export const executePurchase = async ({
   const activeItem = packageProduct || product;
 
   if (activeItem) {
-    finalProductName = activeItem.name || finalProductName;
-    finalCategory = activeItem.category || finalCategory;
-    finalImage = activeItem.image || finalImage;
+    finalProductName =
+      (activeItem.isNameOverridden && activeItem.customName) ||
+      activeItem.name ||
+      product?.name ||
+      finalProductName;
+    finalCategory =
+      activeItem.category ||
+      activeItem.subCategoryName ||
+      product?.category ||
+      finalCategory;
+    finalImage =
+      (activeItem.isImageOverridden && activeItem.customImage) ||
+      activeItem.customImage ||
+      activeItem.image ||
+      activeItem.subCategoryImage ||
+      activeItem.providerImage ||
+      product?.customImage ||
+      product?.image ||
+      product?.subCategoryImage ||
+      finalImage;
+  }
+
+  if (!finalImage) {
+    const imgSubId = activeItem?.subCategoryId || product?.subCategoryId;
+    if (imgSubId) {
+      const imgSub = await SubCategory.findById(imgSubId).select('image').lean();
+      if (imgSub?.image) {
+        finalImage = imgSub.image;
+      }
+    }
   }
 
   // The authoritative provider source
@@ -1699,6 +1726,10 @@ export const getCustomOrdersAdmin = async (query = {}) => {
   const [orders, total, countsAgg] = await Promise.all([
     Order.find(filter)
       .populate('userId', 'name email phone balance currency accountNumber')
+      .populate(
+        'productId',
+        'name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName'
+      )
       .sort({ createdAt: -1 })
       .skip(skip)
       .limit(limit)
@@ -1709,6 +1740,32 @@ export const getCustomOrdersAdmin = async (query = {}) => {
       { $group: { _id: '$status', count: { $sum: 1 } } },
     ]),
   ]);
+
+  // Batch-load SubCategory images for any order still missing a direct image
+  const missingSubCatIds = new Set();
+  for (const o of orders) {
+    const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+    const directImg =
+      o.image ||
+      (prod?.isImageOverridden && prod?.customImage) ||
+      prod?.customImage ||
+      prod?.image ||
+      prod?.subCategoryImage ||
+      prod?.providerImage ||
+      '';
+    if (!directImg && prod?.subCategoryId) {
+      missingSubCatIds.add(String(prod.subCategoryId));
+    }
+  }
+  const subCatImageMap = new Map();
+  if (missingSubCatIds.size > 0) {
+    const subCats = await SubCategory.find({ _id: { $in: Array.from(missingSubCatIds) } })
+      .select('image name')
+      .lean();
+    for (const sc of subCats) {
+      if (sc.image) subCatImageMap.set(String(sc._id), sc.image);
+    }
+  }
 
   const stats = {
     all: 0,
@@ -1729,16 +1786,66 @@ export const getCustomOrdersAdmin = async (query = {}) => {
   stats.pending = (stats.pending || 0) + (stats.processing || 0);
   stats.rejected = (stats.failed || 0);
 
-  const formattedOrders = orders.map((o) => ({
-    ...o,
-    id: o._id,
-    user: o.userId,
-    price: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-    priceCharged: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-    originalPrice: o.costPrice ?? o.originalPrice ?? 0,
-    userPrice: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-    costPrice: o.costPrice ?? o.originalPrice ?? 0,
-  }));
+  const formattedOrders = orders.map((o) => {
+    const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+    const resolvedName =
+      (o.productName && String(o.productName).trim()) ||
+      (prod?.isNameOverridden && prod?.customName) ||
+      prod?.name ||
+      'منتج خاص';
+    const resolvedImage =
+      (o.image && String(o.image).trim()) ||
+      (prod?.isImageOverridden && prod?.customImage) ||
+      prod?.customImage ||
+      prod?.image ||
+      prod?.subCategoryImage ||
+      prod?.providerImage ||
+      (prod?.subCategoryId ? subCatImageMap.get(String(prod.subCategoryId)) || '' : '') ||
+      '';
+    const resolvedCategory =
+      (o.category && String(o.category).trim()) ||
+      prod?.category ||
+      prod?.subCategoryName ||
+      'مزودي الخاص';
+    const resolvedMainCategory = prod?.mainCategory || 'games';
+    const resolvedExtraFields =
+      (o.extraFields && typeof o.extraFields === 'object' && Object.keys(o.extraFields).length > 0
+        ? o.extraFields
+        : o.providerPayload?.extraFields && typeof o.providerPayload.extraFields === 'object'
+          ? o.providerPayload.extraFields
+          : {}) || {};
+    const resolvedAdminNote =
+      o.adminNote || o.providerResponse?.adminNote || '';
+
+    return {
+      ...o,
+      id: o._id,
+      user: o.userId,
+      productName: resolvedName,
+      name: resolvedName,
+      image: resolvedImage,
+      category: resolvedCategory,
+      mainCategory: resolvedMainCategory,
+      item: {
+        id: prod?._id || o.productId || null,
+        name: resolvedName,
+        image: resolvedImage,
+        category: resolvedCategory,
+        mainCategory: resolvedMainCategory,
+      },
+      extraFields: resolvedExtraFields,
+      metadata: {
+        ...(o.metadata || {}),
+        extraFields: resolvedExtraFields,
+      },
+      adminNote: resolvedAdminNote,
+      price: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
+      priceCharged: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
+      originalPrice: o.costPrice ?? o.originalPrice ?? 0,
+      userPrice: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
+      costPrice: o.costPrice ?? o.originalPrice ?? 0,
+    };
+  });
 
   return {
     orders: formattedOrders,
