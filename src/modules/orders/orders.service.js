@@ -996,6 +996,37 @@ export const clearAdminOrdersCache = () => {
   adminAggCache.clear();
 };
 
+// Helper: Parse custom date range bounds accurately in GMT+3 (inclusive of both start and end days)
+const parseGmt3DateRange = (rawStart, rawEnd) => {
+  const parseBound = (raw, isEnd) => {
+    if (!raw) return null;
+    const str = String(raw).trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(str)) {
+      const [y, m, d] = str.split('-').map(Number);
+      return isEnd
+        ? new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 3 * 3600 * 1000)
+        : new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 3 * 3600 * 1000);
+    }
+    const parsed = new Date(str);
+    return isNaN(parsed.getTime()) ? null : parsed;
+  };
+
+  let start = parseBound(rawStart, false);
+  let end = parseBound(rawEnd, true);
+  if (!start || !end) return null;
+
+  if (start.getTime() > end.getTime()) {
+    // Auto-swap if user passed dates in reverse order
+    const swappedStart = parseBound(rawEnd, false);
+    const swappedEnd = parseBound(rawStart, true);
+    if (swappedStart && swappedEnd) {
+      start = swappedStart;
+      end = swappedEnd;
+    }
+  }
+  return { start, end };
+};
+
 export const getAllOrdersAdmin = async (query = {}) => {
   const filter = {};
 
@@ -1029,8 +1060,13 @@ export const getAllOrdersAdmin = async (query = {}) => {
     }
   }
 
-  // 4. Filter by Date (today, yesterday, this_week, this_month, YYYY-MM-DD, or startDate & endDate)
-  if (query.date && query.date !== 'all') {
+  // 4. Filter by Date (startDate & endDate range, today, yesterday, this_week, this_month, or YYYY-MM-DD)
+  if (query.startDate && query.endDate) {
+    const range = parseGmt3DateRange(query.startDate, query.endDate);
+    if (range) {
+      filter.createdAt = { $gte: range.start, $lte: range.end };
+    }
+  } else if (query.date && query.date !== 'all' && query.date !== 'custom') {
     if (query.date === 'today') {
       const nowGmt3 = new Date(Date.now() + 3 * 3600 * 1000);
       const y = nowGmt3.getUTCFullYear();
@@ -1060,12 +1096,6 @@ export const getAllOrdersAdmin = async (query = {}) => {
       const [y, m, d] = query.date.split('-').map(Number);
       const start = new Date(Date.UTC(y, m - 1, d, 0, 0, 0, 0) - 3 * 3600 * 1000);
       const end = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999) - 3 * 3600 * 1000);
-      filter.createdAt = { $gte: start, $lte: end };
-    }
-  } else if (query.startDate && query.endDate) {
-    const start = new Date(query.startDate);
-    const end = new Date(query.endDate);
-    if (!isNaN(start.getTime()) && !isNaN(end.getTime())) {
       filter.createdAt = { $gte: start, $lte: end };
     }
   }
@@ -1991,12 +2021,24 @@ export const getProfitReportsAdmin = async (query = {}) => {
   let groupByFormat; // for MongoDB timeline $dateToString
 
   if (query.startDate && query.endDate) {
-    startDate = new Date(query.startDate);
-    endDate = new Date(query.endDate);
-    const diff = endDate.getTime() - startDate.getTime();
-    prevEndDate = new Date(startDate.getTime() - 1);
-    prevStartDate = new Date(prevEndDate.getTime() - diff);
-    groupByFormat = diff > 60 * 24 * 3600 * 1000 ? '%Y-%m' : '%Y-%m-%d';
+    const range = parseGmt3DateRange(query.startDate, query.endDate);
+    if (range) {
+      startDate = range.start;
+      endDate = range.end;
+      const diff = Math.max(24 * 3600 * 1000 - 1, endDate.getTime() - startDate.getTime());
+      prevEndDate = new Date(startDate.getTime() - 1);
+      prevStartDate = new Date(prevEndDate.getTime() - diff);
+      groupByFormat = diff > 60 * 24 * 3600 * 1000 ? '%Y-%m' : '%Y-%m-%d';
+    } else {
+      startDate = new Date(now);
+      startDate.setDate(now.getDate() - 29);
+      startDate.setHours(0, 0, 0, 0);
+      prevEndDate = new Date(startDate.getTime() - 1);
+      prevStartDate = new Date(prevEndDate);
+      prevStartDate.setDate(prevStartDate.getDate() - 29);
+      prevStartDate.setHours(0, 0, 0, 0);
+      groupByFormat = '%Y-%m-%d';
+    }
   } else if (period === 'weekly') {
     // Last 7 full days
     startDate = new Date(now);
