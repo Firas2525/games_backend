@@ -2436,6 +2436,19 @@ export const getProfitReportsAdmin = async (query = {}) => {
       prevStartDate.setHours(0, 0, 0, 0);
       groupByFormat = '%Y-%m-%d';
     }
+  } else if (period === 'today') {
+    // Today in GMT+3 (00:00:00.000 to 23:59:59.999 GMT+3)
+    const gmt3Now = new Date(now.getTime() + 3 * 3600 * 1000);
+    const y = gmt3Now.getUTCFullYear();
+    const m = gmt3Now.getUTCMonth();
+    const d = gmt3Now.getUTCDate();
+    startDate = new Date(Date.UTC(y, m, d, 0, 0, 0, 0) - 3 * 3600 * 1000);
+    endDate = new Date(Date.UTC(y, m, d, 23, 59, 59, 999) - 3 * 3600 * 1000);
+
+    prevEndDate = new Date(startDate.getTime() - 1);
+    prevStartDate = new Date(startDate.getTime() - 24 * 3600 * 1000);
+
+    groupByFormat = '%Y-%m-%d';
   } else if (period === 'weekly') {
     // Last 7 full days
     startDate = new Date(now);
