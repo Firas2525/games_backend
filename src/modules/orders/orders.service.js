@@ -135,11 +135,18 @@ export const executePurchase = async ({
     }
   }
 
-  // Lock both immediately for 60 seconds
+  // Lock both immediately for 60 seconds (released automatically if pre-deduction validation fails)
   const lockExpiry = nowMs + 60 * 1000;
   activeOrderLocks.set(userLockKey, lockExpiry);
   if (targetLockKey) activeOrderLocks.set(targetLockKey, lockExpiry);
 
+  let balanceDeducted = false;
+  const releaseLocks = () => {
+    activeOrderLocks.delete(userLockKey);
+    if (targetLockKey) activeOrderLocks.delete(targetLockKey);
+  };
+
+  try {
   const startTime = Date.now();
 
   const user = await User.findById(userId);
@@ -159,7 +166,9 @@ export const executePurchase = async ({
   let source = 'custom';
 
   if (productId) {
-    product = await Product.findById(productId);
+    product = mongoose.isValidObjectId(productId)
+      ? await Product.findById(productId)
+      : await Product.findOne({ externalId: String(productId) });
   }
 
   if (packageId) {
@@ -203,10 +212,10 @@ export const executePurchase = async ({
 
   if (!finalImage) {
     const imgSubId = activeItem?.subCategoryId || product?.subCategoryId;
-    if (imgSubId) {
-      const imgSub = await SubCategory.findById(imgSubId).select('image').lean();
-      if (imgSub?.image) {
-        finalImage = imgSub.image;
+    if (imgSubId && mongoose.isValidObjectId(imgSubId)) {
+      const imgSub = await SubCategory.findById(imgSubId).select('imageUrl').lean();
+      if (imgSub?.imageUrl) {
+        finalImage = imgSub.imageUrl;
       }
     }
   }
@@ -214,16 +223,16 @@ export const executePurchase = async ({
   // The authoritative provider source
   source = product?.source || packageProduct?.source || activeItem?.source || 'custom';
 
-  // 1.05 Anti-duplicate order check within 60 seconds (cooldown across DB)
+  // 1.05 Anti-duplicate order check within 60 seconds (cooldown across DB - ignore failed orders)
   const oneMinuteAgo = new Date(Date.now() - 60 * 1000);
   const targetProductId = product?._id || activeItem?._id || (mongoose.isValidObjectId(productId) ? productId : null);
   const normalizedTargetId = targetId ? String(targetId).trim() : '';
 
   const duplicateOr = [
-    { userId: user._id, createdAt: { $gte: oneMinuteAgo } },
+    { userId: user._id, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } },
   ];
   if (normalizedTargetId.length > 0) {
-    duplicateOr.push({ targetId: normalizedTargetId, createdAt: { $gte: oneMinuteAgo } });
+    duplicateOr.push({ targetId: normalizedTargetId, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } });
   }
 
   const recentOrder = await Order.findOne({ $or: duplicateOr }).sort({ createdAt: -1 }).lean();
@@ -239,12 +248,11 @@ export const executePurchase = async ({
   // 1.1 Strict Currency & Source Matching Check (Lira vs Dollar isolation)
   const userCurrency = (user.currency || 'USD').toUpperCase();
   const isUserSyp = userCurrency === 'SYP' || userCurrency === 'ل.س';
-  const isProductSyp =
-    activeItem?.source === 'roya_syp' ||
-    activeItem?.currency === 'ل.س' ||
-    (activeItem?.currency || '').toUpperCase() === 'SYP' ||
-    currency === 'ل.س' ||
-    (currency || '').toUpperCase() === 'SYP';
+  const isProductSyp = activeItem
+    ? (activeItem.source === 'roya_syp' ||
+        activeItem.currency === 'ل.س' ||
+        (activeItem.currency || '').toUpperCase() === 'SYP')
+    : (currency === 'ل.س' || (currency || '').toUpperCase() === 'SYP');
 
   const isCustomProduct = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
   if (isUserSyp && !isProductSyp && !isCustomProduct) {
@@ -253,7 +261,7 @@ export const executePurchase = async ({
       HTTP_STATUS.BAD_REQUEST
     );
   }
-  if (!isUserSyp && isProductSyp) {
+  if (!isUserSyp && isProductSyp && !isCustomProduct) {
     throw new ApiError(
       'عذراً، حسابك بالدولار ولا يمكنك شراء منتجات من مصدر الليرة السورية (ل.س)',
       HTTP_STATUS.BAD_REQUEST
@@ -372,13 +380,17 @@ export const executePurchase = async ({
       : baseCost;
   }
 
-  // If user is SYP and custom product was created in USD, convert to SYP using exchange rate ONCE:
+  // Convert custom product currency between USD and SYP when user's wallet currency differs
   const exchangeRate = Number(settings.exchangeRateUsdToSyp) || 15000;
   let exchangeAdjustedCost = baseCost;
   if (isUserSyp && isCustom && !isProductSyp) {
     exchangeAdjustedCost = Math.round(baseCost * exchangeRate);
     baseCost = exchangeAdjustedCost;
     priceBeforeDiscount = Math.round(priceBeforeDiscount * exchangeRate);
+  } else if (!isUserSyp && isCustom && isProductSyp && exchangeRate > 0) {
+    exchangeAdjustedCost = Number((baseCost / exchangeRate).toFixed(4));
+    baseCost = exchangeAdjustedCost;
+    priceBeforeDiscount = Number((priceBeforeDiscount / exchangeRate).toFixed(4));
   }
 
   const minProfitFloor = hasCustomUserProfit ? 0.4 : 0;
@@ -488,7 +500,11 @@ export const executePurchase = async ({
     ? Number((((totalUserPrice - totalCost) / totalCost) * 100).toFixed(2))
     : profitPercentage;
 
-  // 3. Verify user balance
+  // 3. Verify valid price & user balance
+  if (isNaN(totalUserPrice) || totalUserPrice <= 0) {
+    throw new ApiError('سعر المنتج غير مضبوط بشكل صحيح، يرجى التواصل مع الإدارة', HTTP_STATUS.BAD_REQUEST);
+  }
+
   const currentBalance = user.balance || 0;
   if (currentBalance < totalUserPrice) {
     throw new ApiError(
@@ -518,6 +534,7 @@ export const executePurchase = async ({
       HTTP_STATUS.BAD_REQUEST
     );
   }
+  balanceDeducted = true;
 
   const previousBalance = Number((deductedUser.balance + totalUserPrice).toFixed(4));
   const newBalance = deductedUser.balance;
@@ -541,13 +558,22 @@ export const executePurchase = async ({
     note: `شراء: ${finalProductName} (${targetId || 'رقم الحساب'})`,
   });
 
+  // Sanitize extraFields keys to prevent BSON key errors on dots or leading '$'
+  const sanitizedExtraFields = {};
+  if (extraFields && typeof extraFields === 'object') {
+    for (const [k, v] of Object.entries(extraFields)) {
+      const cleanKey = String(k).replace(/\./g, '…').replace(/^\$/, '').trim();
+      if (cleanKey) sanitizedExtraFields[cleanKey] = v;
+    }
+  }
+
   // 6. Dispatch order to external Provider API (SW Games / Brand1Card / Auto1Card)
   const basePayload = {
     externalId: activeItem?.externalId || packageId || product?.externalId,
     targetId: targetId || '',
     costPrice: totalCost,
     quantity: validQuantity,
-    extraFields,
+    extraFields: sanitizedExtraFields,
   };
 
   const isCustomProvider = source === 'custom' || activeItem?.source === 'custom';
@@ -561,7 +587,7 @@ export const executePurchase = async ({
         provider: 'مزودي الخاص',
         targetId: targetId || '',
         quantity: validQuantity,
-        extraFields,
+        extraFields: sanitizedExtraFields,
       }
       : basePayload,
     providerResponse: isCustomProvider
@@ -682,7 +708,7 @@ export const executePurchase = async ({
       category: finalCategory,
       image: finalImage,
       targetId: targetId || '',
-      extraFields,
+      extraFields: sanitizedExtraFields,
       quantity: validQuantity,
       source,
       costPrice: totalCost,
@@ -790,6 +816,13 @@ export const executePurchase = async ({
     },
     coinsAwarded,
   };
+  } catch (err) {
+    if (!balanceDeducted) {
+      releaseLocks();
+    }
+    console.error('[EXECUTE PURCHASE ERROR]:', err?.message || err);
+    throw err;
+  }
 };
 
 /**
@@ -1775,10 +1808,10 @@ export const getCustomOrdersAdmin = async (query = {}) => {
   const subCatImageMap = new Map();
   if (missingSubCatIds.size > 0) {
     const subCats = await SubCategory.find({ _id: { $in: Array.from(missingSubCatIds) } })
-      .select('image name')
+      .select('imageUrl name')
       .lean();
     for (const sc of subCats) {
-      if (sc.image) subCatImageMap.set(String(sc._id), sc.image);
+      if (sc.imageUrl) subCatImageMap.set(String(sc._id), sc.imageUrl);
     }
   }
 
