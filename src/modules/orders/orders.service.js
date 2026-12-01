@@ -500,6 +500,25 @@ export const executePurchase = async ({
     ? Number((((totalUserPrice - totalCost) / totalCost) * 100).toFixed(2))
     : profitPercentage;
 
+  if (isCustom) {
+    console.log('[CUSTOM ORDER PRICING]:', {
+      productId: activeItem?._id?.toString() || productId,
+      name: finalProductName,
+      dbOriginalPrice: activeItem?.originalPrice,
+      dbSellingPrice: activeItem?.sellingPrice,
+      dbPrice: activeItem?.price,
+      isExchange: isExchangeProduct,
+      isUserSyp,
+      isProductSyp,
+      unitCost,
+      resolvedUnitSellingPrice,
+      validQuantity,
+      totalCost,
+      totalUserPrice,
+      profit,
+    });
+  }
+
   // 3. Verify valid price & user balance
   if (isNaN(totalUserPrice) || totalUserPrice <= 0) {
     throw new ApiError('سعر المنتج غير مضبوط بشكل صحيح، يرجى التواصل مع الإدارة', HTTP_STATUS.BAD_REQUEST);
@@ -1102,6 +1121,83 @@ const parseGmt3DateRange = (rawStart, rawEnd) => {
   return { start, end };
 };
 
+const resolveAndRepairCustomOrderFinancials = (o, ordersToBackfill = []) => {
+  const userPrice = Number(o.userPrice ?? o.priceCharged ?? o.price ?? 0);
+  let costPrice = Number(o.costPrice ?? o.originalPrice ?? 0);
+  const isFailedOrCancelled =
+    o.status === 'failed' || o.status === 'cancelled' || o.refunded === true;
+
+  if (isFailedOrCancelled) {
+    return { userPrice, costPrice, profit: 0 };
+  }
+
+  let profit = Number(o.profit || 0);
+  if (profit > 0) {
+    return { userPrice, costPrice, profit };
+  }
+
+  const curr = String(o.currency || '').toUpperCase();
+  const isSyp = curr === 'SYP' || curr === 'ل.س';
+
+  // Case 1: Stored costPrice is already lower than userPrice, just profit was 0
+  if (userPrice > costPrice && costPrice >= 0) {
+    profit = isSyp
+      ? Math.round(userPrice - costPrice)
+      : Number((userPrice - costPrice).toFixed(4));
+    if (o._id && profit > 0) {
+      ordersToBackfill.push({ _id: o._id, costPrice, profit });
+    }
+    return { userPrice, costPrice, profit };
+  }
+
+  // Case 2: Custom order had wrong costPrice == userPrice (e.g. from legacy exchangeRate/0-cost bug)
+  // Derive real costPrice & profit from the linked Product's originalPrice vs sellingPrice
+  const isCustomOrder =
+    o.source === 'custom' ||
+    o.providerPayload?.isManual === true ||
+    o.providerPayload?.provider === 'مزودي الخاص';
+  const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
+
+  if (isCustomOrder && prod && userPrice > 0) {
+    const prodSelling = Number(
+      (prod.sellingPrice > 0 ? prod.sellingPrice : null) ??
+      (prod.price > 0 ? prod.price : null) ??
+      0
+    );
+    const hasProdCost = prod.originalPrice !== undefined && prod.originalPrice !== null;
+    const prodCost = hasProdCost ? Number(prod.originalPrice) : prodSelling;
+
+    if (prodSelling > 0 && prodCost >= 0 && prodSelling > prodCost) {
+      const ratio = prodCost / prodSelling;
+      costPrice = isSyp
+        ? Math.round(userPrice * ratio)
+        : Number((userPrice * ratio).toFixed(4));
+      profit = isSyp
+        ? Math.max(0, Math.round(userPrice - costPrice))
+        : Number(Math.max(0, userPrice - costPrice).toFixed(4));
+
+      if (o._id && profit > 0) {
+        ordersToBackfill.push({ _id: o._id, costPrice, profit });
+      }
+    }
+  }
+
+  return { userPrice, costPrice, profit };
+};
+
+const persistBackfilledOrderFinancials = (items = []) => {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const ops = items.map((it) => ({
+    updateOne: {
+      filter: { _id: it._id },
+      update: { $set: { costPrice: it.costPrice, profit: it.profit } },
+    },
+  }));
+  Order.bulkWrite(ops, { ordered: false })
+    .then(() => clearAdminOrdersCache())
+    .catch((err) => console.warn('[Order Profit Backfill Warning]:', err.message));
+};
+
 export const getAllOrdersAdmin = async (query = {}) => {
   const filter = {};
 
@@ -1236,10 +1332,22 @@ export const getAllOrdersAdmin = async (query = {}) => {
   // Direct, lean query using indexed sort - returns in ~10-30ms
   const orders = await Order.find(filter)
     .populate('userId', 'name email phone avatar balance currency userCode')
+    .populate('productId', 'originalPrice sellingPrice price currency source')
     .sort({ createdAt: -1 })
     .skip(skip)
     .limit(limit)
     .lean();
+
+  // Repair any custom orders whose profit was saved as 0 despite sellingPrice > originalPrice
+  const ordersToBackfill = [];
+  for (const o of orders) {
+    const fin = resolveAndRepairCustomOrderFinancials(o, ordersToBackfill);
+    o.costPrice = fin.costPrice;
+    o.profit = fin.profit;
+  }
+  if (ordersToBackfill.length > 0) {
+    persistBackfilledOrderFinancials(ordersToBackfill);
+  }
 
   let total = orders.length;
   let counts = {
@@ -1255,7 +1363,7 @@ export const getAllOrdersAdmin = async (query = {}) => {
     syp: { revenue: 0, cost: 0, profit: 0, count: 0 },
   };
 
-  if (isCacheValid) {
+  if (isCacheValid && ordersToBackfill.length === 0) {
     total = cachedMeta.total;
     counts = cachedMeta.counts;
     stats = cachedMeta.stats;
@@ -1776,7 +1884,7 @@ export const getCustomOrdersAdmin = async (query = {}) => {
       .populate('userId', 'name email phone balance currency accountNumber')
       .populate(
         'productId',
-        'name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName'
+        'name customName isNameOverridden image customImage isImageOverridden subCategoryImage providerImage category mainCategory subCategoryId subCategoryName originalPrice sellingPrice price currency source'
       )
       .sort({ createdAt: -1 })
       .skip(skip)
@@ -1834,6 +1942,7 @@ export const getCustomOrdersAdmin = async (query = {}) => {
   stats.pending = (stats.pending || 0) + (stats.processing || 0);
   stats.rejected = (stats.failed || 0);
 
+  const customOrdersToBackfill = [];
   const formattedOrders = orders.map((o) => {
     const prod = o.productId && typeof o.productId === 'object' ? o.productId : null;
     const resolvedName =
@@ -1865,15 +1974,10 @@ export const getCustomOrdersAdmin = async (query = {}) => {
     const resolvedAdminNote =
       o.adminNote || o.providerResponse?.adminNote || '';
 
-    const resolvedUserPrice = Number(o.userPrice ?? o.priceCharged ?? o.price ?? 0);
-    const resolvedCostPrice = Number(o.costPrice ?? o.originalPrice ?? 0);
-    const isFailedOrCancelled =
-      o.status === 'failed' || o.status === 'cancelled' || o.refunded === true;
-    const resolvedProfit = isFailedOrCancelled
-      ? 0
-      : (Number(o.profit) > 0
-        ? Number(o.profit)
-        : Number(Math.max(0, resolvedUserPrice - resolvedCostPrice).toFixed(4)));
+    const fin = resolveAndRepairCustomOrderFinancials(o, customOrdersToBackfill);
+    const resolvedUserPrice = fin.userPrice;
+    const resolvedCostPrice = fin.costPrice;
+    const resolvedProfit = fin.profit;
 
     return {
       ...o,
@@ -1905,6 +2009,10 @@ export const getCustomOrdersAdmin = async (query = {}) => {
       profit: resolvedProfit,
     };
   });
+
+  if (customOrdersToBackfill.length > 0) {
+    persistBackfilledOrderFinancials(customOrdersToBackfill);
+  }
 
   return {
     orders: formattedOrders,
