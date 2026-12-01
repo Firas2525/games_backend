@@ -2351,6 +2351,10 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
 
       const isDiscountApplied = userPrice < priceBeforeDiscount;
 
+      const swFields = Array.isArray(pkg.rawPayload?.daynamicFields)
+        ? pkg.rawPayload.daynamicFields
+        : (pkg.requiredFields || []);
+
       return {
         id: pkg.externalId || pkg._id.toString(),
         productId: pkg._id.toString(),
@@ -2363,9 +2367,9 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         costPrice: baseCost,
         originalPrice: baseCost,
         currency: isUserSyp ? 'ل.س' : (pkg.currency || '$'),
-        params: (pkg.requiredFields || []).map(
-          (f) => f.label || f.key || 'ايدي اللاعب'
-        ),
+        params: swFields
+          .map((f) => f?.label || f?.name || f?.key || '')
+          .filter(Boolean),
         categoryName: pkg.category,
         available: pkg.isAvailable,
         minCount,
@@ -2375,13 +2379,23 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
     });
 
     const rootCounts = resolvePackageCounts(product);
+    const resolvedProductRequiredFields = Array.isArray(product.rawPayload?.daynamicFields)
+      ? product.rawPayload.daynamicFields.map((f) => ({
+          name: f.name || 'Player_ID',
+          label: f.label || f.name || 'ID Player',
+          type: f.type || 'text',
+          placeholder: f.placeholder || f.help_text || 'يرجى إدخال البيانات المطلوبة',
+          required: f.required !== false,
+        }))
+      : (product.requiredFields || []);
+
     const swProviderFields = {
       source: product.source,
       productId: product._id.toString(),
       externalId: product.externalId,
       name: product.name,
       rawDaynamicFields: product.rawPayload?.daynamicFields ?? null,
-      storedRequiredFields: product.requiredFields || [],
+      resolvedRequiredFields: resolvedProductRequiredFields,
       packagesParams: packages.map((p) => ({
         id: p.id,
         name: p.name,
@@ -2396,6 +2410,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
     return {
       product: {
         ...product,
+        requiredFields: resolvedProductRequiredFields,
         minCount: rootCounts.minCount,
         maxCount: rootCounts.maxCount,
         qtyValues: rootCounts.qtyValues,
@@ -2510,9 +2525,9 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
             originalPrice: product.originalPrice || baseCost,
             currency: isUserSyp ? '\u0644.\u0633' : '$',
             params:
-              Array.isArray(pkg.params) && pkg.params.length > 0
-                ? pkg.params
-                : ['ايدي اللاعب'],
+              Array.isArray(pkg.params_info) && pkg.params_info.length > 0
+                ? pkg.params_info.map((info) => info?.label || info?.key || '').filter(Boolean)
+                : (Array.isArray(pkg.params) && pkg.params.length > 0 ? pkg.params : []),
             categoryName: pkg.category_name || product.category,
             available: pkg.available !== false,
             minCount,
@@ -2596,7 +2611,22 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   }
 
   const fallbackCounts = resolvePackageCounts(product);
-  const fallbackParams = (product.requiredFields || []).map((f) => f.label || f.key || 'Player_ID');
+  let fallbackParams;
+  if (product.source !== 'custom' && Array.isArray(product.rawPayload?.daynamicFields)) {
+    fallbackParams = product.rawPayload.daynamicFields
+      .map((f) => f?.label || f?.name || f?.key || '')
+      .filter(Boolean);
+  } else if (product.source !== 'custom' && Array.isArray(product.rawPayload?.params_info) && product.rawPayload.params_info.length > 0) {
+    fallbackParams = product.rawPayload.params_info
+      .map((info) => info?.label || info?.key || '')
+      .filter(Boolean);
+  } else if (product.source !== 'custom' && Array.isArray(product.rawPayload?.params)) {
+    fallbackParams = product.rawPayload.params.filter(Boolean);
+  } else {
+    fallbackParams = (product.requiredFields || [])
+      .map((f) => f?.label || f?.name || f?.key || '')
+      .filter(Boolean);
+  }
 
   console.log('================ [PRODUCT DETAILS - FALLBACK / STORED] ================');
   console.log('Product:', {

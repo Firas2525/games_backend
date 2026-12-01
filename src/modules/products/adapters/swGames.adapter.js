@@ -72,22 +72,11 @@ export const normalizeSwGamesProduct = (
 
   const requiredFields = (item.daynamicFields || []).map((f) => ({
     name: f.name || 'Player_ID',
-    label: f.label || 'ID Player',
+    label: f.label || f.name || 'ID Player',
     type: f.type || 'text',
-    placeholder: f.placeholder || 'يرجى إدخال ايدي اللاعب هنا',
+    placeholder: f.placeholder || f.help_text || 'يرجى إدخال البيانات المطلوبة',
     required: f.required !== false,
   }));
-
-  // Fallback if no dynamic fields provided
-  if (requiredFields.length === 0) {
-    requiredFields.push({
-      name: 'Player_ID',
-      label: 'ايدي اللاعب (Player ID)',
-      type: 'text',
-      placeholder: 'يرجى إدخال ايدي الحساب أو اللاعب',
-      required: true,
-    });
-  }
 
   const rawPrice = item.price !== undefined && item.price !== null ? String(item.price) : '0';
   const priceNum = parseFloat(rawPrice) || 0;

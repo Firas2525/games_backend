@@ -46,16 +46,6 @@ export const normalizeBrand1CardProduct = (item) => {
     }));
   }
 
-  if (requiredFields.length === 0) {
-    requiredFields.push({
-      name: 'Player_ID',
-      label: 'ايدي اللاعب (Player ID)',
-      type: 'text',
-      placeholder: 'يرجى إدخال ايدي الحساب أو اللاعب',
-      required: true,
-    });
-  }
-
   const rawPrice = item.price !== undefined && item.price !== null ? String(item.price) : '0';
   const priceNum = parseFloat(rawPrice) || 0;
   const name = item.name || 'بدون اسم';
