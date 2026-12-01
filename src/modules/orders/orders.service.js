@@ -754,7 +754,7 @@ export const executePurchase = async ({
  * Automatically refunds user wallet for a failed/cancelled order with full price (including profit margin).
  * Guaranteed to prevent double refunds via the `refunded` boolean flag.
  */
-export const refundOrderWallet = async (order, resultData = null, customNote = '') => {
+export const refundOrderWallet = async (order, resultData = null, customNote = '', { skipPush = false } = {}) => {
   if (order.refunded) {
     return false;
   }
@@ -815,16 +815,18 @@ export const refundOrderWallet = async (order, resultData = null, customNote = '
   } catch (txErr) {
     console.error('[refundOrderWallet] Transaction logging failed (non-fatal):', txErr.message);
   }
-  // Notify User about refund
-  const pushCoinsText = coinsDeducted > 0 ? ` وإلغاء ${coinsDeducted} كوينز كاش باك من حسابك.` : '.';
-  sendDirectUserNotification(targetUserId, {
-    title: 'تحديث بشأن طلبك: تم استرجاع المبلغ ↩️',
-    body: `تم إلغاء/فشل طلب (${order.productName || 'طلب شحن'}) واسترجاع المبلغ (${refundAmount} ${normalizedCurrency}) إلى محفظتك${pushCoinsText}`,
-    data: {
-      type: 'order_refunded',
-      orderId: String(order.orderId || order._id),
-    },
-  }).catch((err) => console.error('[Refund Push Error]:', err.message));
+  // Notify User about refund (unless caller sends a more specific rejection/cancellation push)
+  if (!skipPush) {
+    const pushCoinsText = coinsDeducted > 0 ? ` وإلغاء ${coinsDeducted} كوينز كاش باك من حسابك.` : '.';
+    sendDirectUserNotification(targetUserId, {
+      title: 'تحديث بشأن طلبك: تم استرجاع المبلغ ↩️',
+      body: `تم إلغاء/فشل طلب (${order.productName || 'طلب شحن'}) واسترجاع المبلغ (${refundAmount} ${normalizedCurrency}) إلى محفظتك${pushCoinsText}`,
+      data: {
+        type: 'order_refunded',
+        orderId: String(order.orderId || order._id),
+      },
+    }).catch((err) => console.error('[Refund Push Error]:', err.message));
+  }
 
   clearAdminOrdersCache();
   return true;
@@ -1795,8 +1797,8 @@ export const cancelOrRejectCustomOrder = async (orderId, { reason = '', isReject
   const actionText = isReject ? 'رفض الطلب' : 'إلغاء الطلب';
   const customNote = reason ? `${actionText}: ${reason}` : `${actionText} من قبل الإدارة وإرجاع الرصيد للمحفظة`;
 
-  // Process full wallet refund
-  await refundOrderWallet(order, null, customNote);
+  // Process full wallet refund (skip duplicate push; detailed push sent right below)
+  await refundOrderWallet(order, null, customNote, { skipPush: true });
 
   order.status = isReject ? 'failed' : 'cancelled';
   order.providerResponse = {

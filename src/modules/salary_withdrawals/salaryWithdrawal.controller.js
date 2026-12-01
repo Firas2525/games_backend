@@ -5,7 +5,7 @@ import { Transaction } from '../users/transactions.model.js';
 import { getSettings, getEffectiveExchangeRates } from '../settings/settings.service.js';
 import { ApiResponse } from '../../utils/apiResponse.js';
 import { HTTP_STATUS } from '../../constants/httpStatusCodes.js';
-import { sendAdminNotification } from '../../config/firebaseAdmin.js';
+import { sendAdminNotification, sendDirectUserNotification } from '../../config/firebaseAdmin.js';
 
 // ==================== USER CONTROLLERS ====================
 
@@ -464,6 +464,17 @@ export const updateSalaryWithdrawalStatus = async (req, res) => {
       }
       await request.save();
 
+      sendDirectUserNotification(user._id, {
+        title: 'تمت الموافقة على طلب سحب الراتب ✅💵',
+        body: `تم قبول طلب سحب (${request.serviceName}) وإضافة ${creditAmount} ${effectiveCurrency === 'SYP' ? 'ل.س' : '$'} إلى محفظتك بنجاح!`,
+        data: {
+          type: 'salary_withdrawal_approved',
+          requestId: String(request.requestId || request._id),
+          amount: String(creditAmount),
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+      }).catch((err) => console.error('[Salary Approved Push Error]:', err.message));
+
       return ApiResponse.success(
         res,
         {
@@ -490,6 +501,19 @@ export const updateSalaryWithdrawalStatus = async (req, res) => {
     }
 
     await request.save();
+
+    if (status === 'rejected') {
+      sendDirectUserNotification(request.userId, {
+        title: 'تم رفض طلب سحب الراتب ❌',
+        body: `عذراً، تم رفض طلب سحب (${request.serviceName}).${request.adminNotes ? ' السبب: ' + request.adminNotes : ''}`,
+        data: {
+          type: 'salary_withdrawal_rejected',
+          requestId: String(request.requestId || request._id),
+          reason: request.adminNotes || '',
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+      }).catch((err) => console.error('[Salary Rejected Push Error]:', err.message));
+    }
 
     const statusAr =
       status === 'approved' ? 'قبول' : status === 'rejected' ? 'رفض' : 'قيد الانتظار';

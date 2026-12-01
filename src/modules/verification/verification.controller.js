@@ -3,7 +3,7 @@ import { User } from '../users/users.model.js';
 import { ApiResponse } from '../../utils/apiResponse.js';
 import { HTTP_STATUS } from '../../constants/httpStatusCodes.js';
 import { getSettings } from '../settings/settings.service.js';
-import { sendAdminNotification } from '../../config/firebaseAdmin.js';
+import { sendAdminNotification, sendDirectUserNotification } from '../../config/firebaseAdmin.js';
 
 /**
  * Normalization helper for dynamic verification fields
@@ -383,6 +383,16 @@ export const updateVerificationStatus = async (req, res) => {
       user.verificationRejectionReason = '';
       await user.save();
 
+      sendDirectUserNotification(user._id, {
+        title: 'تم توثيق حسابك بنجاح ✅🛡️',
+        body: 'تهانينا! تمت الموافقة على طلب توثيق حسابك وأصبح حسابك موثقاً رسمياً.',
+        data: {
+          type: 'verification_approved',
+          requestId: String(request._id),
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+      }).catch((err) => console.error('[Verification Approved Push Error]:', err.message));
+
       return ApiResponse.success(
         res,
         { request, user },
@@ -409,6 +419,17 @@ export const updateVerificationStatus = async (req, res) => {
       user.verificationStatus = 'rejected';
       user.verificationRejectionReason = rejectionReason.trim();
       await user.save();
+
+      sendDirectUserNotification(user._id, {
+        title: 'تم رفض طلب توثيق الحساب ❌',
+        body: `عذراً، تم رفض طلب توثيق حسابك. السبب: ${request.rejectionReason}`,
+        data: {
+          type: 'verification_rejected',
+          requestId: String(request._id),
+          reason: request.rejectionReason,
+          click_action: 'FLUTTER_NOTIFICATION_CLICK',
+        },
+      }).catch((err) => console.error('[Verification Rejected Push Error]:', err.message));
 
       return ApiResponse.success(
         res,
