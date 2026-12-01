@@ -2375,6 +2375,24 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
     });
 
     const rootCounts = resolvePackageCounts(product);
+    const swProviderFields = {
+      source: product.source,
+      productId: product._id.toString(),
+      externalId: product.externalId,
+      name: product.name,
+      rawDaynamicFields: product.rawPayload?.daynamicFields ?? null,
+      storedRequiredFields: product.requiredFields || [],
+      packagesParams: packages.map((p) => ({
+        id: p.id,
+        name: p.name,
+        params: p.params,
+      })),
+    };
+    console.log('================ [PRODUCT DETAILS - SW GAMES / ROYA] ================');
+    console.log('Required Fields (Provider):', JSON.stringify(swProviderFields, null, 2));
+    console.log('Raw Provider Payload:', JSON.stringify(product.rawPayload || null, null, 2));
+    console.log('=====================================================================');
+
     return {
       product: {
         ...product,
@@ -2383,6 +2401,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         qtyValues: rootCounts.qtyValues,
       },
       source: product.source,
+      providerRawPayload: product.rawPayload || null,
       packages,
     };
   }
@@ -2417,6 +2436,22 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
       if (res.ok) {
         const json = await res.json();
         const items = Array.isArray(json) ? json : json?.data ? json.data : [json];
+
+        const brandProviderFields = items.map((pkg) => ({
+          id: pkg?.id,
+          name: pkg?.name,
+          params: pkg?.params ?? null,
+          params_info: pkg?.params_info ?? null,
+          qty_values: pkg?.qty_values ?? null,
+          min_count: pkg?.min_count ?? pkg?.minCount ?? null,
+          max_count: pkg?.max_count ?? pkg?.maxCount ?? null,
+        }));
+        console.log('================ [PRODUCT DETAILS - BRAND1CARD LIVE API] ================');
+        console.log('Product:', { id: product._id.toString(), externalId: product.externalId, name: product.name, source: product.source });
+        console.log('Required Fields (Provider Live API):', JSON.stringify(brandProviderFields, null, 2));
+        console.log('Full Live Provider API Response:', JSON.stringify(json, null, 2));
+        console.log('=========================================================================');
+
         const packages = items.map((pkg) => {
           let minCount =
             pkg.min_count || pkg.minCount
@@ -2489,6 +2524,8 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         return {
           product,
           source: product.source || 'brand1card',
+          providerLiveData: json,
+          providerRawPayload: product.rawPayload || null,
           packages,
         };
       }
@@ -2559,6 +2596,24 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   }
 
   const fallbackCounts = resolvePackageCounts(product);
+  const fallbackParams = (product.requiredFields || []).map((f) => f.label || f.key || 'Player_ID');
+
+  console.log('================ [PRODUCT DETAILS - FALLBACK / STORED] ================');
+  console.log('Product:', {
+    id: product._id.toString(),
+    externalId: product.externalId,
+    name: product.name,
+    source: product.source,
+  });
+  console.log('Required Fields (Stored):', JSON.stringify({
+    requiredFields: product.requiredFields || [],
+    params: fallbackParams,
+    rawParams: product.rawPayload?.params ?? null,
+    rawParamsInfo: product.rawPayload?.params_info ?? null,
+    rawDaynamicFields: product.rawPayload?.daynamicFields ?? null,
+  }, null, 2));
+  console.log('Raw Provider Payload:', JSON.stringify(product.rawPayload || null, null, 2));
+  console.log('=======================================================================');
 
   return {
     product: {
@@ -2572,6 +2627,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
       qtyValues: fallbackCounts.qtyValues,
     },
     source: product.source,
+    providerRawPayload: product.rawPayload || null,
     packages: [
       {
         id: product.externalId,
@@ -2585,7 +2641,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         costPrice: customBaseCost,
         originalPrice: customBaseCost,
         currency: resolvedCustomCurrency,
-        params: (product.requiredFields || []).map((f) => f.label || f.key || 'Player_ID'),
+        params: fallbackParams,
         categoryName: product.category,
         available: product.isAvailable,
         minCount: fallbackCounts.minCount,
