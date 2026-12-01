@@ -498,7 +498,8 @@ export const executePurchase = async ({
       : Number(exactRateUsdTotal.toFixed(4));
     const rateUnitUsd = 1 / unitsPerDollar;
     const rateUnitInUserCurr = isUserSyp ? rateUnitUsd * exchangeRate : rateUnitUsd;
-    const unitTolerance = isUserSyp ? Math.max(0.5, 0.00002 * exchangeRate) : 0.00002;
+    // Tight relative tolerance (0.05%) ONLY to absorb 6-decimal rounding drift of (1 / unitsPerDollar)
+    const unitTolerance = Math.max(rateUnitInUserCurr * 0.0005, 1e-7);
 
     // Respect admin's explicit sellingPrice when it differs from 1/unitsPerDollar;
     // otherwise use exact division (validQuantity / unitsPerDollar) to avoid 6-decimal rounding drift.
@@ -510,10 +511,20 @@ export const executePurchase = async ({
       totalUserPrice = exactRateTotal;
     }
 
-    // Always calculate real totalCost from admin's explicit originalPrice (unitCost) — NEVER force it equal to totalUserPrice!
+    // Always calculate real totalCost from admin's explicit originalPrice (unitCost) — NEVER snap it to totalUserPrice when unitCost < sellingPrice!
     if (hasExplicitCustomCost && unitCost >= 0) {
       if (unitCost === 0) {
         totalCost = 0;
+      } else if (resolvedUnitSellingPrice > 0 && unitCost < resolvedUnitSellingPrice) {
+        totalCost = isUserSyp
+          ? Math.round(unitCost * validQuantity)
+          : Number((unitCost * validQuantity).toFixed(4));
+        if (totalCost >= totalUserPrice) {
+          const ratio = unitCost / resolvedUnitSellingPrice;
+          totalCost = isUserSyp
+            ? Math.round(totalUserPrice * ratio)
+            : Number((totalUserPrice * ratio).toFixed(4));
+        }
       } else if (Math.abs(unitCost - rateUnitInUserCurr) <= unitTolerance) {
         totalCost = exactRateTotal;
       } else {
