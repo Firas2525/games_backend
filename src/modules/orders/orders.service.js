@@ -325,7 +325,18 @@ export const executePurchase = async ({
   const discountPercent = activeItem?.discountPercent || product?.discountPercent || 0;
   const incomingClientPrice = Number(clientBasePrice || userPrice || price || amount || 0);
 
-  const regularSellingPrice = Number(activeItem?.sellingPrice ?? activeItem?.price ?? product?.sellingPrice ?? product?.price ?? 0);
+  const regularSellingPrice = Number(
+    (activeItem?.sellingPrice > 0 ? activeItem.sellingPrice : null) ??
+    (activeItem?.price > 0 ? activeItem.price : null) ??
+    (product?.sellingPrice > 0 ? product.sellingPrice : null) ??
+    (product?.price > 0 ? product.price : null) ??
+    0
+  );
+  const hasExplicitCustomCost =
+    isCustom &&
+    ((activeItem?.originalPrice !== undefined && activeItem?.originalPrice !== null) ||
+      (product?.originalPrice !== undefined && product?.originalPrice !== null));
+
   let baseCost = isCustom
     ? Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0)
     : (activeItem?.originalPrice && activeItem.originalPrice > 0
@@ -336,7 +347,7 @@ export const executePurchase = async ({
           ? activeItem.price
           : (incomingClientPrice > 0 ? incomingClientPrice : 0));
 
-  if (isCustom && baseCost <= 0) {
+  if (isCustom && !hasExplicitCustomCost && baseCost <= 0) {
     if (profitPercentage > 0 && regularSellingPrice > 0) {
       baseCost = Number((regularSellingPrice / (1 + profitPercentage / 100)).toFixed(4));
     } else {
@@ -361,12 +372,12 @@ export const executePurchase = async ({
       : baseCost;
   }
 
-  // If user is SYP and custom product was created in USD, convert to SYP using exchange rate:
+  // If user is SYP and custom product was created in USD, convert to SYP using exchange rate ONCE:
   const exchangeRate = Number(settings.exchangeRateUsdToSyp) || 15000;
   let exchangeAdjustedCost = baseCost;
   if (isUserSyp && isCustom && !isProductSyp) {
-    baseCost = Math.round(baseCost * exchangeRate);
     exchangeAdjustedCost = Math.round(baseCost * exchangeRate);
+    baseCost = exchangeAdjustedCost;
     priceBeforeDiscount = Math.round(priceBeforeDiscount * exchangeRate);
   }
 
@@ -459,12 +470,16 @@ export const executePurchase = async ({
 
   if (isExchangeProduct && unitsPerDollar > 0) {
     const usdAmount = validQuantity / unitsPerDollar;
+    const costRatio =
+      resolvedUnitSellingPrice > 0 && unitCost >= 0 && unitCost < resolvedUnitSellingPrice
+        ? unitCost / resolvedUnitSellingPrice
+        : 1;
     if (isUserSyp) {
       totalUserPrice = Math.round(usdAmount * exchangeRate);
-      totalCost = Math.round(usdAmount * exchangeRate);
+      totalCost = Math.round(totalUserPrice * costRatio);
     } else {
       totalUserPrice = Number(usdAmount.toFixed(4));
-      totalCost = Number(usdAmount.toFixed(4));
+      totalCost = Number((totalUserPrice * costRatio).toFixed(4));
     }
     finalProductName = `${finalProductName} (${validQuantity} ${exchangeUnitName})`;
   }
@@ -1817,6 +1832,16 @@ export const getCustomOrdersAdmin = async (query = {}) => {
     const resolvedAdminNote =
       o.adminNote || o.providerResponse?.adminNote || '';
 
+    const resolvedUserPrice = Number(o.userPrice ?? o.priceCharged ?? o.price ?? 0);
+    const resolvedCostPrice = Number(o.costPrice ?? o.originalPrice ?? 0);
+    const isFailedOrCancelled =
+      o.status === 'failed' || o.status === 'cancelled' || o.refunded === true;
+    const resolvedProfit = isFailedOrCancelled
+      ? 0
+      : (Number(o.profit) > 0
+        ? Number(o.profit)
+        : Number(Math.max(0, resolvedUserPrice - resolvedCostPrice).toFixed(4)));
+
     return {
       ...o,
       id: o._id,
@@ -1839,11 +1864,12 @@ export const getCustomOrdersAdmin = async (query = {}) => {
         extraFields: resolvedExtraFields,
       },
       adminNote: resolvedAdminNote,
-      price: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-      priceCharged: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-      originalPrice: o.costPrice ?? o.originalPrice ?? 0,
-      userPrice: o.userPrice ?? o.priceCharged ?? o.price ?? 0,
-      costPrice: o.costPrice ?? o.originalPrice ?? 0,
+      price: resolvedUserPrice,
+      priceCharged: resolvedUserPrice,
+      originalPrice: resolvedCostPrice,
+      userPrice: resolvedUserPrice,
+      costPrice: resolvedCostPrice,
+      profit: resolvedProfit,
     };
   });
 
