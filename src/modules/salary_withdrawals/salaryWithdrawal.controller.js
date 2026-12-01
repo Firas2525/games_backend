@@ -288,11 +288,20 @@ export const updateSalaryService = async (req, res) => {
       return ApiResponse.error(res, 'الخدمة غير موجودة', HTTP_STATUS.NOT_FOUND);
     }
 
-    if (name !== undefined) service.name = name.trim();
-    if (description !== undefined) service.description = description.trim();
-    if (imageUrl !== undefined) service.imageUrl = imageUrl.trim();
+    if (name !== undefined) service.name = String(name).trim();
+    if (description !== undefined) service.description = String(description).trim();
+    if (imageUrl !== undefined) service.imageUrl = String(imageUrl).trim();
     if (requiredFields !== undefined && Array.isArray(requiredFields)) {
       service.requiredFields = requiredFields.map((f) => String(f).trim()).filter(Boolean);
+    }
+    if (minQuantity !== undefined && !isNaN(Number(minQuantity))) {
+      service.minQuantity = Math.max(1, Number(minQuantity));
+    }
+    if (maxQuantity !== undefined && !isNaN(Number(maxQuantity))) {
+      service.maxQuantity = Math.max(1, Number(maxQuantity));
+    }
+    if (unitName !== undefined && String(unitName).trim()) {
+      service.unitName = String(unitName).trim();
     }
     if (adminFields !== undefined && Array.isArray(adminFields)) {
       service.adminFields = adminFields
@@ -301,9 +310,10 @@ export const updateSalaryService = async (req, res) => {
           value: f && f.value ? String(f.value).trim() : '',
         }))
         .filter((f) => f.value || f.label);
-      if (service.adminFields.length > 0 && service.adminFields[0].value) {
-        service.adminReceiverId = service.adminFields[0].value;
-      }
+      service.adminReceiverId =
+        service.adminFields.length > 0 && service.adminFields[0].value
+          ? service.adminFields[0].value
+          : (adminReceiverId !== undefined ? String(adminReceiverId).trim() : '');
     } else if (adminReceiverId !== undefined) {
       service.adminReceiverId = String(adminReceiverId).trim();
     }
