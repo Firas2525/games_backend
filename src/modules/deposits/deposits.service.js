@@ -166,6 +166,15 @@ export const ensureDefaultMethods = async () => {
   } else {
     // Clear any existing badges to keep payment method titles clean
     await DepositMethod.updateMany({ badge: { $ne: '' } }, { $set: { badge: '' } });
+    // Ensure legacy methods without explicit allowReceiptImage do not show image upload unless required
+    await DepositMethod.updateMany(
+      { allowReceiptImage: { $exists: false }, requiresReceiptImage: { $ne: true } },
+      { $set: { allowReceiptImage: false } }
+    );
+    await DepositMethod.updateMany(
+      { requiresReceiptImage: true, allowReceiptImage: { $ne: true } },
+      { $set: { allowReceiptImage: true } }
+    );
   }
 };
 
@@ -208,16 +217,43 @@ export const createDepositRequest = async ({
     throw new ApiError('طريقة الإيداع غير متاحة حالياً', HTTP_STATUS.NOT_FOUND);
   }
 
+  const isOperationFieldKey = (key = '') => {
+    const k = String(key).toLowerCase();
+    if (
+      k.includes('هاتف') ||
+      k.includes('جوال') ||
+      k.includes('موبايل') ||
+      k.includes('واتساب') ||
+      k.includes('phone') ||
+      k.includes('whatsapp')
+    ) {
+      return false;
+    }
+    return (
+      k.includes('عملية') ||
+      k.includes('إشعار') ||
+      k.includes('اشعار') ||
+      k.includes('مرجع') ||
+      k.includes('كود') ||
+      k.includes('txid') ||
+      k.includes('hash') ||
+      k.includes('reference') ||
+      k.includes('transaction') ||
+      k.includes('order') ||
+      k.includes('رقم')
+    );
+  };
+
   // Validate custom required fields if specified by admin
-  const submittedFields = fieldsData && typeof fieldsData === 'object' ? fieldsData : {};
-  const methodRequiredFields = Array.isArray(method.requiredFields) && method.requiredFields.length > 0
-    ? method.requiredFields
-    : [];
+  const submittedFields = fieldsData && typeof fieldsData === 'object' ? { ...fieldsData } : {};
+  const methodRequiredFields = Array.isArray(method.customFields) && method.customFields.length > 0
+    ? method.customFields.filter((f) => f && f.name && f.required !== false).map((f) => f.name)
+    : (Array.isArray(method.requiredFields) && method.requiredFields.length > 0 ? method.requiredFields : []);
 
   if (methodRequiredFields.length > 0) {
     for (const fieldName of methodRequiredFields) {
       let val = submittedFields[fieldName];
-      if ((val === undefined || String(val).trim() === '') && (fieldName.includes('عملية') || fieldName.includes('إشعار'))) {
+      if ((val === undefined || String(val).trim() === '') && isOperationFieldKey(fieldName) && operationNumber) {
         val = operationNumber;
         submittedFields[fieldName] = operationNumber;
       }
@@ -227,19 +263,27 @@ export const createDepositRequest = async ({
     }
   }
 
-  let cleanOperation = String(operationNumber || '').trim();
+  let cleanOperation = '';
+  let hasRealOperationNumber = false;
+  for (const [k, v] of Object.entries(submittedFields)) {
+    const valStr = String(v || '').trim();
+    if (valStr && isOperationFieldKey(k)) {
+      cleanOperation = valStr;
+      hasRealOperationNumber = true;
+      break;
+    }
+  }
   if (!cleanOperation) {
-    for (const [k, v] of Object.entries(submittedFields)) {
-      if (k.includes('عملية') || k.includes('إشعار') || k.includes('رقم') || k.includes('معرف')) {
-        cleanOperation = String(v).trim();
-        break;
+    const explicitOp = String(operationNumber || '').trim();
+    if (explicitOp && !explicitOp.startsWith('OP-')) {
+      // Do not treat a non-operation field value (like sender name) as an operation number
+      const matchesNonOpField = Object.entries(submittedFields).some(
+        ([k, v]) => !isOperationFieldKey(k) && String(v || '').trim() === explicitOp
+      );
+      if (!matchesNonOpField) {
+        cleanOperation = explicitOp;
+        hasRealOperationNumber = true;
       }
-    }
-    if (!cleanOperation && Object.values(submittedFields).length > 0) {
-      cleanOperation = String(Object.values(submittedFields)[0]).trim();
-    }
-    if (!cleanOperation) {
-      cleanOperation = `OP-${Date.now().toString().slice(-6)}`;
     }
   }
 
@@ -258,7 +302,9 @@ export const createDepositRequest = async ({
     );
   }
 
-  if (method.allowReceiptImage !== false && method.requiresReceiptImage && !String(receiptImage || '').trim()) {
+  const imageAllowed = Boolean(method.allowReceiptImage || method.requiresReceiptImage);
+  const cleanReceiptImage = imageAllowed ? String(receiptImage || '').trim() : '';
+  if (method.requiresReceiptImage && !cleanReceiptImage) {
     throw new ApiError('طريقة الإيداع هذه تتطلب إرفاق صورة إشعار التحويل', HTTP_STATUS.BAD_REQUEST);
   }
 
@@ -272,13 +318,15 @@ export const createDepositRequest = async ({
     }
   }
 
-  // Check duplicate operation number for same method
-  const existingOp = await Deposit.findOne({
-    methodKey,
-    operationNumber: cleanOperation,
-  });
-  if (existingOp) {
-    throw new ApiError('رقم العملية هذا تم إرساله مسبقاً، يرجى التحقق من الرقم المدخل', HTTP_STATUS.CONFLICT);
+  // Check duplicate operation number ONLY when a real operation/reference number was supplied
+  if (hasRealOperationNumber && cleanOperation) {
+    const existingOp = await Deposit.findOne({
+      methodKey,
+      operationNumber: cleanOperation,
+    });
+    if (existingOp) {
+      throw new ApiError('رقم العملية هذا تم إرساله مسبقاً، يرجى التحقق من الرقم المدخل', HTTP_STATUS.CONFLICT);
+    }
   }
 
   // Get system daily exchange rates (Buy & Sell)
@@ -395,7 +443,7 @@ export const createDepositRequest = async ({
     operationNumber: cleanOperation,
     fieldsData: sanitizedDepositFields,
     note: String(note || '').trim(),
-    receiptImage: String(receiptImage || '').trim(),
+    receiptImage: cleanReceiptImage,
     status: 'pending',
   });
 
@@ -678,11 +726,18 @@ export const createDepositMethod = async (data) => {
     cleanRequiredFields = data.requiredFields.map((f) => String(f).trim()).filter(Boolean);
   }
 
+  const requiresReceiptImage = Boolean(data.requiresReceiptImage);
+  const allowReceiptImage = requiresReceiptImage
+    ? true
+    : (data.allowReceiptImage !== undefined ? Boolean(data.allowReceiptImage) : false);
+
   const method = await DepositMethod.create({
     ...data,
     key,
-    allowReceiptImage: data.allowReceiptImage !== undefined ? Boolean(data.allowReceiptImage) : true,
-    requiresReceiptImage: Boolean(data.requiresReceiptImage),
+    account: String(data.account || '').trim(),
+    address: String(data.address || '').trim(),
+    allowReceiptImage,
+    requiresReceiptImage,
     customFields: customFields !== undefined ? customFields : (cleanRequiredFields || []).map((f) => ({ name: f, required: true })),
     requiredFields: cleanRequiredFields !== undefined ? cleanRequiredFields : [],
     currencyType: isCustom ? 'OTHER' : (data.currency === 'SYP' ? 'SYP' : 'USD'),
@@ -720,10 +775,26 @@ export const updateDepositMethod = async (id, data) => {
     cleanRequiredFields = data.requiredFields.map((f) => String(f).trim()).filter(Boolean);
   }
 
+  const imageUpdate = {};
+  if (data.requiresReceiptImage !== undefined) {
+    imageUpdate.requiresReceiptImage = Boolean(data.requiresReceiptImage);
+  }
+  if (data.allowReceiptImage !== undefined) {
+    const allow = Boolean(data.allowReceiptImage);
+    imageUpdate.allowReceiptImage = imageUpdate.requiresReceiptImage ? true : allow;
+    if (!allow) {
+      imageUpdate.requiresReceiptImage = false;
+    }
+  } else if (data.requiresReceiptImage !== undefined) {
+    // If a client only toggles requiresReceiptImage without sending allowReceiptImage, sync allowReceiptImage with it
+    imageUpdate.allowReceiptImage = Boolean(data.requiresReceiptImage);
+  }
+
   const updatePayload = {
     ...data,
-    ...(data.allowReceiptImage !== undefined ? { allowReceiptImage: Boolean(data.allowReceiptImage) } : {}),
-    ...(data.requiresReceiptImage !== undefined ? { requiresReceiptImage: Boolean(data.requiresReceiptImage) } : {}),
+    ...(data.account !== undefined ? { account: String(data.account || '').trim() } : {}),
+    ...(data.address !== undefined ? { address: String(data.address || '').trim() } : {}),
+    ...imageUpdate,
     ...(customFields !== undefined ? { customFields } : {}),
     ...(cleanRequiredFields !== undefined ? { requiredFields: cleanRequiredFields } : {}),
     ...(data.currencyType ? {

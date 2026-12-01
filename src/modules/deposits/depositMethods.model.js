@@ -59,7 +59,7 @@ const depositMethodSchema = new mongoose.Schema(
     },
     address: {
       type: String,
-      required: true,
+      default: '',
       trim: true,
     },
     fee: {
@@ -101,7 +101,7 @@ const depositMethodSchema = new mongoose.Schema(
     },
     allowReceiptImage: {
       type: Boolean,
-      default: true,
+      default: false,
     },
     requiresReceiptImage: {
       type: Boolean,
@@ -133,6 +133,11 @@ const depositMethodSchema = new mongoose.Schema(
     toJSON: {
       transform: (doc, ret) => {
         ret.id = ret._id;
+        ret.requiresReceiptImage = Boolean(ret.requiresReceiptImage);
+        ret.allowReceiptImage = ret.requiresReceiptImage ? true : Boolean(ret.allowReceiptImage);
+        ret.receiptImageMode = ret.requiresReceiptImage
+          ? 'required'
+          : (ret.allowReceiptImage ? 'optional' : 'hidden');
         delete ret._id;
         delete ret.__v;
         return ret;
