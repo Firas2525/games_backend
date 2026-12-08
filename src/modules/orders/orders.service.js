@@ -109,19 +109,23 @@ export const executePurchase = async ({
   price,
   amount,
   currency = '$',
+  isApiOrder = false,
 }) => {
   // 0. Concurrency & Fast In-Memory 60s Cooldown Guard (Stops race condition double-taps immediately)
+  // For Partner API orders (isApiOrder=true), only lock on identical targetId so resellers can send concurrent orders for different customers.
   const nowMs = Date.now();
-  const userLockKey = `user_${userId}`;
+  const userLockKey = isApiOrder ? null : `user_${userId}`;
   const targetLockKey = targetId && String(targetId).trim().length > 0 ? `target_${String(targetId).trim()}` : null;
 
-  const userExp = activeOrderLocks.get(userLockKey);
-  if (userExp && userExp > nowMs) {
-    const remainingSec = Math.max(1, Math.ceil((userExp - nowMs) / 1000));
-    throw new ApiError(
-      `يرجى الانتظار (${remainingSec} ثانية) قبل إرسال طلب جديد لتفادي التكرار وحماية محفظتك ⏳.`,
-      HTTP_STATUS.TOO_MANY_REQUESTS || 429
-    );
+  if (userLockKey) {
+    const userExp = activeOrderLocks.get(userLockKey);
+    if (userExp && userExp > nowMs) {
+      const remainingSec = Math.max(1, Math.ceil((userExp - nowMs) / 1000));
+      throw new ApiError(
+        `يرجى الانتظار (${remainingSec} ثانية) قبل إرسال طلب جديد لتفادي التكرار وحماية محفظتك ⏳.`,
+        HTTP_STATUS.TOO_MANY_REQUESTS || 429
+      );
+    }
   }
 
   if (targetLockKey) {
@@ -135,756 +139,758 @@ export const executePurchase = async ({
     }
   }
 
-  // Lock both immediately for 60 seconds (released automatically if pre-deduction validation fails)
+  // Lock immediately for 60 seconds (released automatically if pre-deduction validation fails)
   const lockExpiry = nowMs + 60 * 1000;
-  activeOrderLocks.set(userLockKey, lockExpiry);
+  if (userLockKey) activeOrderLocks.set(userLockKey, lockExpiry);
   if (targetLockKey) activeOrderLocks.set(targetLockKey, lockExpiry);
 
   let balanceDeducted = false;
   const releaseLocks = () => {
-    activeOrderLocks.delete(userLockKey);
+    if (userLockKey) activeOrderLocks.delete(userLockKey);
     if (targetLockKey) activeOrderLocks.delete(targetLockKey);
   };
 
   try {
-  const startTime = Date.now();
+    const startTime = Date.now();
 
-  const user = await User.findById(userId);
-  if (!user) {
-    throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
-  }
-  if (!user.isActive) {
-    throw new ApiError('الحساب غير نشط حالياً', HTTP_STATUS.FORBIDDEN);
-  }
-
-  // 1. Fetch exact product / package item
-  let product = null;
-  let packageProduct = null;
-  let finalProductName = productName || 'طلب شحن ألعاب';
-  let finalCategory = category || 'ألعاب';
-  let finalImage = image || '';
-  let source = 'custom';
-
-  if (productId) {
-    product = mongoose.isValidObjectId(productId)
-      ? await Product.findById(productId)
-      : await Product.findOne({ externalId: String(productId) });
-  }
-
-  if (packageId) {
-    const pkgQuery = {
-      $or: [
-        { externalId: String(packageId) },
-        ...(mongoose.isValidObjectId(packageId) ? [{ _id: packageId }] : []),
-      ],
-    };
-    // Lock package search to the product's source so Brand packages never match a Roya item
-    if (product?.source) {
-      pkgQuery.source = product.source;
+    const user = await User.findById(userId);
+    if (!user) {
+      throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
     }
-    packageProduct = await Product.findOne(pkgQuery);
-  }
+    if (!user.isActive) {
+      throw new ApiError('الحساب غير نشط حالياً', HTTP_STATUS.FORBIDDEN);
+    }
 
-  const activeItem = packageProduct || product;
+    // 1. Fetch exact product / package item
+    let product = null;
+    let packageProduct = null;
+    let finalProductName = productName || 'طلب شحن ألعاب';
+    let finalCategory = category || 'ألعاب';
+    let finalImage = image || '';
+    let source = 'custom';
 
-  if (activeItem) {
-    finalProductName =
-      (activeItem.isNameOverridden && activeItem.customName) ||
-      activeItem.name ||
-      product?.name ||
-      finalProductName;
-    const rawSubCat = (activeItem.subCategoryName || product?.subCategoryName || '').trim();
-    const hasRealSubCat = rawSubCat && !['عام', 'عامة', 'uncategorized', 'العناصر الجديدة'].includes(rawSubCat.toLowerCase());
-    finalCategory =
-      (hasRealSubCat ? rawSubCat : null) ||
-      activeItem.category ||
-      product?.category ||
-      finalCategory;
-    finalImage =
-      (activeItem.isImageOverridden && activeItem.customImage) ||
-      activeItem.customImage ||
-      activeItem.image ||
-      activeItem.subCategoryImage ||
-      activeItem.providerImage ||
-      product?.customImage ||
-      product?.image ||
-      product?.subCategoryImage ||
-      finalImage;
-  }
+    if (productId) {
+      product = mongoose.isValidObjectId(productId)
+        ? await Product.findById(productId)
+        : await Product.findOne({ externalId: String(productId) });
+    }
 
-  if (!finalImage) {
-    const imgSubId = activeItem?.subCategoryId || product?.subCategoryId;
-    if (imgSubId && mongoose.isValidObjectId(imgSubId)) {
-      const imgSub = await SubCategory.findById(imgSubId).select('imageUrl').lean();
-      if (imgSub?.imageUrl) {
-        finalImage = imgSub.imageUrl;
+    if (packageId) {
+      const pkgQuery = {
+        $or: [
+          { externalId: String(packageId) },
+          ...(mongoose.isValidObjectId(packageId) ? [{ _id: packageId }] : []),
+        ],
+      };
+      // Lock package search to the product's source so Brand packages never match a Roya item
+      if (product?.source) {
+        pkgQuery.source = product.source;
+      }
+      packageProduct = await Product.findOne(pkgQuery);
+    }
+
+    const activeItem = packageProduct || product;
+
+    if (activeItem) {
+      finalProductName =
+        (activeItem.isNameOverridden && activeItem.customName) ||
+        activeItem.name ||
+        product?.name ||
+        finalProductName;
+      const rawSubCat = (activeItem.subCategoryName || product?.subCategoryName || '').trim();
+      const hasRealSubCat = rawSubCat && !['عام', 'عامة', 'uncategorized', 'العناصر الجديدة'].includes(rawSubCat.toLowerCase());
+      finalCategory =
+        (hasRealSubCat ? rawSubCat : null) ||
+        activeItem.category ||
+        product?.category ||
+        finalCategory;
+      finalImage =
+        (activeItem.isImageOverridden && activeItem.customImage) ||
+        activeItem.customImage ||
+        activeItem.image ||
+        activeItem.subCategoryImage ||
+        activeItem.providerImage ||
+        product?.customImage ||
+        product?.image ||
+        product?.subCategoryImage ||
+        finalImage;
+    }
+
+    if (!finalImage) {
+      const imgSubId = activeItem?.subCategoryId || product?.subCategoryId;
+      if (imgSubId && mongoose.isValidObjectId(imgSubId)) {
+        const imgSub = await SubCategory.findById(imgSubId).select('imageUrl').lean();
+        if (imgSub?.imageUrl) {
+          finalImage = imgSub.imageUrl;
+        }
       }
     }
-  }
 
-  // The authoritative provider source
-  source = product?.source || packageProduct?.source || activeItem?.source || 'custom';
+    // The authoritative provider source
+    source = product?.source || packageProduct?.source || activeItem?.source || 'custom';
 
-  // 1.05 Anti-duplicate order check within 60 seconds (cooldown across DB - ignore failed orders)
-  const oneMinuteAgo = new Date(Date.now() - 60 * 1000);
-  const targetProductId = product?._id || activeItem?._id || (mongoose.isValidObjectId(productId) ? productId : null);
-  const normalizedTargetId = targetId ? String(targetId).trim() : '';
+    // 1.05 Anti-duplicate order check within 60 seconds (cooldown across DB - ignore failed orders)
+    const oneMinuteAgo = new Date(Date.now() - 60 * 1000);
+    const targetProductId = product?._id || activeItem?._id || (mongoose.isValidObjectId(productId) ? productId : null);
+    const normalizedTargetId = targetId ? String(targetId).trim() : '';
 
-  const duplicateOr = [
-    { userId: user._id, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } },
-  ];
-  if (normalizedTargetId.length > 0) {
-    duplicateOr.push({ targetId: normalizedTargetId, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } });
-  }
+    const duplicateOr = isApiOrder
+      ? []
+      : [{ userId: user._id, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } }];
+    if (normalizedTargetId.length > 0) {
+      duplicateOr.push({ targetId: normalizedTargetId, status: { $ne: 'failed' }, createdAt: { $gte: oneMinuteAgo } });
+    }
 
-  const recentOrder = await Order.findOne({ $or: duplicateOr }).sort({ createdAt: -1 }).lean();
-  if (recentOrder) {
-    const elapsedSeconds = Math.floor((Date.now() - new Date(recentOrder.createdAt).getTime()) / 1000);
-    const remainingSeconds = Math.max(1, 60 - elapsedSeconds);
-    throw new ApiError(
-      `هناك طلب تم إرساله بالفعل مؤخراً (${recentOrder.productName || 'طلب شحن'}). يرجى الانتظار (${remainingSeconds} ثانية) قبل إرسال طلب جديد لتفادي التكرار وحماية محفظتك ⏳.`,
-      HTTP_STATUS.TOO_MANY_REQUESTS || 429
-    );
-  }
+    const recentOrder = duplicateOr.length > 0
+      ? await Order.findOne({ $or: duplicateOr }).sort({ createdAt: -1 }).lean()
+      : null;
+    if (recentOrder) {
+      const elapsedSeconds = Math.floor((Date.now() - new Date(recentOrder.createdAt).getTime()) / 1000);
+      const remainingSeconds = Math.max(1, 60 - elapsedSeconds);
+      throw new ApiError(
+        `هناك طلب تم إرساله بالفعل مؤخراً (${recentOrder.productName || 'طلب شحن'}). يرجى الانتظار (${remainingSeconds} ثانية) قبل إرسال طلب جديد لتفادي التكرار وحماية محفظتك ⏳.`,
+        HTTP_STATUS.TOO_MANY_REQUESTS || 429
+      );
+    }
 
-  // 1.1 Strict Currency & Source Matching Check (Lira vs Dollar isolation)
-  const userCurrency = (user.currency || 'USD').toUpperCase();
-  const isUserSyp = userCurrency === 'SYP' || userCurrency === 'ل.س';
-  const isProductSyp = activeItem
-    ? (activeItem.source === 'roya_syp' ||
+    // 1.1 Strict Currency & Source Matching Check (Lira vs Dollar isolation)
+    const userCurrency = (user.currency || 'USD').toUpperCase();
+    const isUserSyp = userCurrency === 'SYP' || userCurrency === 'ل.س';
+    const isProductSyp = activeItem
+      ? (activeItem.source === 'roya_syp' ||
         activeItem.currency === 'ل.س' ||
         (activeItem.currency || '').toUpperCase() === 'SYP')
-    : (currency === 'ل.س' || (currency || '').toUpperCase() === 'SYP');
+      : (currency === 'ل.س' || (currency || '').toUpperCase() === 'SYP');
 
-  const isCustomProduct = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
-  if (isUserSyp && !isProductSyp && !isCustomProduct) {
-    throw new ApiError(
-      'عذراً، حسابك بالليرة السورية ولا يمكنك شراء منتجات من مصدر الدولار ($)',
-      HTTP_STATUS.BAD_REQUEST
-    );
-  }
-  if (!isUserSyp && isProductSyp && !isCustomProduct) {
-    throw new ApiError(
-      'عذراً، حسابك بالدولار ولا يمكنك شراء منتجات من مصدر الليرة السورية (ل.س)',
-      HTTP_STATUS.BAD_REQUEST
-    );
-  }
+    const isCustomProduct = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
+    if (isUserSyp && !isProductSyp && !isCustomProduct) {
+      throw new ApiError(
+        'عذراً، حسابك بالليرة السورية ولا يمكنك شراء منتجات من مصدر الدولار ($)',
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    if (!isUserSyp && isProductSyp && !isCustomProduct) {
+      throw new ApiError(
+        'عذراً، حسابك بالدولار ولا يمكنك شراء منتجات من مصدر الليرة السورية (ل.س)',
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
 
-  const effectiveCurrency = isUserSyp ? 'ل.س' : '$';
+    const effectiveCurrency = isUserSyp ? 'ل.س' : '$';
 
-  // 2. Resolve true base cost and selling price
-  const isCustom = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
-  const settings = await getSettings();
-  const globalProfitPercentage = settings.profitPercentage || 0;
-  let nominalProfitPercentage = globalProfitPercentage;
+    // 2. Resolve true base cost and selling price
+    const isCustom = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
+    const settings = await getSettings();
+    const globalProfitPercentage = settings.profitPercentage || 0;
+    let nominalProfitPercentage = globalProfitPercentage;
 
-  if (isCustom) {
-    const cost = Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0);
-    const selling = Number(activeItem?.sellingPrice ?? activeItem?.price ?? product?.sellingPrice ?? product?.price ?? cost);
-    if (cost > 0 && selling > cost) {
-      nominalProfitPercentage = Number((((selling - cost) / cost) * 100).toFixed(2));
-    } else {
-      const subId = (activeItem?.subCategoryId || product?.subCategoryId)?.toString() || null;
-      if (subId) {
-        const subCat = await SubCategory.findById(subId).select('profitPercentage').lean();
+    if (isCustom) {
+      const cost = Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0);
+      const selling = Number(activeItem?.sellingPrice ?? activeItem?.price ?? product?.sellingPrice ?? product?.price ?? cost);
+      if (cost > 0 && selling > cost) {
+        nominalProfitPercentage = Number((((selling - cost) / cost) * 100).toFixed(2));
+      } else {
+        const subId = (activeItem?.subCategoryId || product?.subCategoryId)?.toString() || null;
+        if (subId) {
+          const subCat = await SubCategory.findById(subId).select('profitPercentage').lean();
+          if (subCat && subCat.profitPercentage !== null && subCat.profitPercentage !== undefined && !isNaN(subCat.profitPercentage)) {
+            nominalProfitPercentage = Number(subCat.profitPercentage);
+          }
+        }
+        if (nominalProfitPercentage === globalProfitPercentage && (activeItem?.mainCategory || product?.mainCategory)) {
+          const cat = await Category.findOne({ key: activeItem?.mainCategory || product?.mainCategory }).select('profitPercentage').lean();
+          if (cat && cat.profitPercentage !== null && cat.profitPercentage !== undefined && !isNaN(cat.profitPercentage)) {
+            nominalProfitPercentage = Number(cat.profitPercentage);
+          }
+        }
+      }
+    } else if (product) {
+      if (product.subCategoryId) {
+        const subCat = await SubCategory.findById(product.subCategoryId).select('profitPercentage').lean();
         if (subCat && subCat.profitPercentage !== null && subCat.profitPercentage !== undefined && !isNaN(subCat.profitPercentage)) {
           nominalProfitPercentage = Number(subCat.profitPercentage);
         }
       }
-      if (nominalProfitPercentage === globalProfitPercentage && (activeItem?.mainCategory || product?.mainCategory)) {
-        const cat = await Category.findOne({ key: activeItem?.mainCategory || product?.mainCategory }).select('profitPercentage').lean();
+      if (nominalProfitPercentage === globalProfitPercentage && product.mainCategory) {
+        const cat = await Category.findOne({ key: product.mainCategory }).select('profitPercentage').lean();
         if (cat && cat.profitPercentage !== null && cat.profitPercentage !== undefined && !isNaN(cat.profitPercentage)) {
           nominalProfitPercentage = Number(cat.profitPercentage);
         }
       }
     }
-  } else if (product) {
-    if (product.subCategoryId) {
-      const subCat = await SubCategory.findById(product.subCategoryId).select('profitPercentage').lean();
-      if (subCat && subCat.profitPercentage !== null && subCat.profitPercentage !== undefined && !isNaN(subCat.profitPercentage)) {
-        nominalProfitPercentage = Number(subCat.profitPercentage);
+
+    // User Custom Profit Scaling Factor:
+    let profitPercentage = nominalProfitPercentage;
+    const userCustomProfit = (user.customProfitPercentage !== null && user.customProfitPercentage !== undefined && !isNaN(user.customProfitPercentage))
+      ? Number(user.customProfitPercentage)
+      : null;
+
+    if (userCustomProfit !== null) {
+      if (globalProfitPercentage > 0) {
+        const userRatio = userCustomProfit / globalProfitPercentage;
+        profitPercentage = Number((nominalProfitPercentage * userRatio).toFixed(2));
+      } else {
+        profitPercentage = userCustomProfit;
+      }
+      // Safety floor: profit margin must never drop below 0.4%
+      if (profitPercentage < 0.4) {
+        profitPercentage = 0.4;
       }
     }
-    if (nominalProfitPercentage === globalProfitPercentage && product.mainCategory) {
-      const cat = await Category.findOne({ key: product.mainCategory }).select('profitPercentage').lean();
-      if (cat && cat.profitPercentage !== null && cat.profitPercentage !== undefined && !isNaN(cat.profitPercentage)) {
-        nominalProfitPercentage = Number(cat.profitPercentage);
+
+    const discountPercent = activeItem?.discountPercent || product?.discountPercent || 0;
+    const incomingClientPrice = Number(clientBasePrice || userPrice || price || amount || 0);
+
+    const regularSellingPrice = Number(
+      (activeItem?.sellingPrice > 0 ? activeItem.sellingPrice : null) ??
+      (activeItem?.price > 0 ? activeItem.price : null) ??
+      (product?.sellingPrice > 0 ? product.sellingPrice : null) ??
+      (product?.price > 0 ? product.price : null) ??
+      0
+    );
+    const hasExplicitCustomCost =
+      isCustom &&
+      ((activeItem?.originalPrice !== undefined && activeItem?.originalPrice !== null) ||
+        (product?.originalPrice !== undefined && product?.originalPrice !== null));
+
+    let baseCost = isCustom
+      ? Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0)
+      : (activeItem?.originalPrice && activeItem.originalPrice > 0
+        ? activeItem.originalPrice
+        : activeItem?.sellingPrice && activeItem.sellingPrice > 0
+          ? activeItem.sellingPrice
+          : activeItem?.price && activeItem.price > 0
+            ? activeItem.price
+            : (incomingClientPrice > 0 ? incomingClientPrice : 0));
+
+    if (isCustom && !hasExplicitCustomCost && baseCost <= 0) {
+      if (profitPercentage > 0 && regularSellingPrice > 0) {
+        baseCost = Number((regularSellingPrice / (1 + profitPercentage / 100)).toFixed(4));
+      } else {
+        baseCost = regularSellingPrice;
       }
     }
-  }
 
-  // User Custom Profit Scaling Factor:
-  let profitPercentage = nominalProfitPercentage;
-  const userCustomProfit = (user.customProfitPercentage !== null && user.customProfitPercentage !== undefined && !isNaN(user.customProfitPercentage))
-    ? Number(user.customProfitPercentage)
-    : null;
-
-  if (userCustomProfit !== null) {
-    if (globalProfitPercentage > 0) {
-      const userRatio = userCustomProfit / globalProfitPercentage;
-      profitPercentage = Number((nominalProfitPercentage * userRatio).toFixed(2));
+    const hasCustomUserProfit = (userCustomProfit !== null && userCustomProfit !== undefined && !isNaN(userCustomProfit));
+    let priceBeforeDiscount;
+    if (isCustom) {
+      if (hasCustomUserProfit && baseCost > 0) {
+        const customCalculated = profitPercentage > 0
+          ? (baseCost >= 1 ? Number((baseCost * (1 + profitPercentage / 100)).toFixed(4)) : Number((baseCost * (1 + profitPercentage / 100)).toFixed(8)))
+          : baseCost;
+        priceBeforeDiscount = Math.min(regularSellingPrice, customCalculated);
+      } else {
+        priceBeforeDiscount = regularSellingPrice;
+      }
     } else {
-      profitPercentage = userCustomProfit;
-    }
-    // Safety floor: profit margin must never drop below 0.4%
-    if (profitPercentage < 0.4) {
-      profitPercentage = 0.4;
-    }
-  }
-
-  const discountPercent = activeItem?.discountPercent || product?.discountPercent || 0;
-  const incomingClientPrice = Number(clientBasePrice || userPrice || price || amount || 0);
-
-  const regularSellingPrice = Number(
-    (activeItem?.sellingPrice > 0 ? activeItem.sellingPrice : null) ??
-    (activeItem?.price > 0 ? activeItem.price : null) ??
-    (product?.sellingPrice > 0 ? product.sellingPrice : null) ??
-    (product?.price > 0 ? product.price : null) ??
-    0
-  );
-  const hasExplicitCustomCost =
-    isCustom &&
-    ((activeItem?.originalPrice !== undefined && activeItem?.originalPrice !== null) ||
-      (product?.originalPrice !== undefined && product?.originalPrice !== null));
-
-  let baseCost = isCustom
-    ? Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0)
-    : (activeItem?.originalPrice && activeItem.originalPrice > 0
-      ? activeItem.originalPrice
-      : activeItem?.sellingPrice && activeItem.sellingPrice > 0
-        ? activeItem.sellingPrice
-        : activeItem?.price && activeItem.price > 0
-          ? activeItem.price
-          : (incomingClientPrice > 0 ? incomingClientPrice : 0));
-
-  if (isCustom && !hasExplicitCustomCost && baseCost <= 0) {
-    if (profitPercentage > 0 && regularSellingPrice > 0) {
-      baseCost = Number((regularSellingPrice / (1 + profitPercentage / 100)).toFixed(4));
-    } else {
-      baseCost = regularSellingPrice;
-    }
-  }
-
-  const hasCustomUserProfit = (userCustomProfit !== null && userCustomProfit !== undefined && !isNaN(userCustomProfit));
-  let priceBeforeDiscount;
-  if (isCustom) {
-    if (hasCustomUserProfit && baseCost > 0) {
-      const customCalculated = profitPercentage > 0
+      priceBeforeDiscount = profitPercentage > 0
         ? (baseCost >= 1 ? Number((baseCost * (1 + profitPercentage / 100)).toFixed(4)) : Number((baseCost * (1 + profitPercentage / 100)).toFixed(8)))
         : baseCost;
-      priceBeforeDiscount = Math.min(regularSellingPrice, customCalculated);
+    }
+
+    // Convert custom product currency between USD and SYP when user's wallet currency differs
+    // Uses exact same effective sellRate as product listing & product details endpoints!
+    const exchangeRate = getEffectiveExchangeRates(settings).sellRate;
+    const smartRound = (v) => {
+      const n = Number(v) || 0;
+      if (n <= 0) return 0;
+      return n >= 1 ? Number(n.toFixed(4)) : Number(n.toFixed(8));
+    };
+    let exchangeAdjustedCost = baseCost;
+    if (isUserSyp && isCustom && !isProductSyp) {
+      // Keep decimal precision for sub-$1 per-unit items (e.g. exchange units) before multiplying by quantity
+      exchangeAdjustedCost = baseCost >= 1 ? Math.round(baseCost * exchangeRate) : Number((baseCost * exchangeRate).toFixed(4));
+      baseCost = exchangeAdjustedCost;
+      priceBeforeDiscount = priceBeforeDiscount >= 1 ? Math.round(priceBeforeDiscount * exchangeRate) : Number((priceBeforeDiscount * exchangeRate).toFixed(4));
+    } else if (!isUserSyp && isCustom && isProductSyp && exchangeRate > 0) {
+      exchangeAdjustedCost = smartRound(baseCost / exchangeRate);
+      baseCost = exchangeAdjustedCost;
+      priceBeforeDiscount = smartRound(priceBeforeDiscount / exchangeRate);
+    }
+
+    const minProfitFloor = hasCustomUserProfit ? 0.4 : 0;
+    let calculatedSellingPrice = priceBeforeDiscount;
+    if (discountPercent > 0 && exchangeAdjustedCost > 0) {
+      const netProfit = Math.max(minProfitFloor, profitPercentage - discountPercent);
+      const discounted = (exchangeAdjustedCost >= 1
+        ? Number((exchangeAdjustedCost * (1 + netProfit / 100)).toFixed(4))
+        : Number((exchangeAdjustedCost * (1 + netProfit / 100)).toFixed(8)));
+      calculatedSellingPrice = Math.min(priceBeforeDiscount, discounted);
+    }
+
+    // STOP-LOSS FLOOR PRICE: minimum profit guaranteed to admin in all circumstances
+    const floorPrice = minProfitFloor > 0
+      ? (exchangeAdjustedCost >= 1 ? Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(4)) : Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(8)))
+      : exchangeAdjustedCost;
+
+    const finalSellingPrice = Math.max(calculatedSellingPrice, floorPrice);
+
+    // Unit selling price charged to user:
+    const resolvedUnitSellingPrice = finalSellingPrice > 0
+      ? finalSellingPrice
+      : (incomingClientPrice > 0 ? incomingClientPrice : exchangeAdjustedCost);
+
+    // Unit cost from provider
+    let unitCost = exchangeAdjustedCost;
+    if (!isCustom && unitCost <= 0 && resolvedUnitSellingPrice > 0) {
+      unitCost =
+        profitPercentage > 0
+          ? (resolvedUnitSellingPrice >= 1 ? Number((resolvedUnitSellingPrice / (1 + profitPercentage / 100)).toFixed(4)) : Number((resolvedUnitSellingPrice / (1 + profitPercentage / 100)).toFixed(8)))
+          : resolvedUnitSellingPrice;
+    }
+
+    const rawParsedQty = Number(quantity);
+    const validQuantity = (!isNaN(rawParsedQty) && rawParsedQty > 0)
+      ? Number(rawParsedQty.toFixed(6))
+      : 1;
+
+    // Validate quantity against product/package minCount & maxCount
+    const rawPayload = activeItem?.rawPayload || {};
+    const rawMin =
+      rawPayload.min_count ??
+      rawPayload.minCount ??
+      rawPayload.min_qty ??
+      rawPayload.min ??
+      (rawPayload.qty_values && typeof rawPayload.qty_values === 'object' && !Array.isArray(rawPayload.qty_values) ? rawPayload.qty_values.min : null);
+    const rawMax =
+      rawPayload.max_count ??
+      rawPayload.maxCount ??
+      rawPayload.max_qty ??
+      rawPayload.max ??
+      (rawPayload.qty_values && typeof rawPayload.qty_values === 'object' && !Array.isArray(rawPayload.qty_values) ? rawPayload.qty_values.max : null);
+
+    const effectiveMin = rawMin !== null && rawMin !== undefined && Number(rawMin) > 0
+      ? Number(rawMin)
+      : (activeItem?.minCount && Number(activeItem.minCount) > 0 ? Number(activeItem.minCount) : 1);
+
+    const effectiveMax = rawMax !== null && rawMax !== undefined && Number(rawMax) > 0
+      ? Number(rawMax)
+      : (activeItem?.maxCount && Number(activeItem.maxCount) > 0 ? Number(activeItem.maxCount) : null);
+
+    const rawQtyValues = activeItem?.qtyValues || rawPayload.qty_values || rawPayload.qtyValues || null;
+    if (Array.isArray(rawQtyValues) && rawQtyValues.length > 0) {
+      const validValues = rawQtyValues.map(Number).filter((v) => !isNaN(v));
+      if (validValues.length > 0 && !validValues.some((v) => Math.abs(v - validQuantity) < 1e-6)) {
+        throw new ApiError(
+          `الكمية غير صحيحة. القيم المتاحة هي: ${validValues.join(', ')}`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
     } else {
-      priceBeforeDiscount = regularSellingPrice;
+      if (validQuantity + 1e-9 < effectiveMin) {
+        throw new ApiError(
+          `الكمية غير صحيحة. أقل كمية مسموح بها لهذا المنتج هي ${effectiveMin}`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+      if (effectiveMax && validQuantity - 1e-9 > effectiveMax) {
+        throw new ApiError(
+          `الكمية غير صحيحة. أقصى كمية مسموح بها لهذا المنتج هي ${effectiveMax}`,
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
     }
-  } else {
-    priceBeforeDiscount = profitPercentage > 0
-      ? (baseCost >= 1 ? Number((baseCost * (1 + profitPercentage / 100)).toFixed(4)) : Number((baseCost * (1 + profitPercentage / 100)).toFixed(8)))
-      : baseCost;
-  }
+    let totalUserPrice = isUserSyp
+      ? Math.round(resolvedUnitSellingPrice * validQuantity)
+      : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
+    let totalCost = isUserSyp
+      ? Math.round(unitCost * validQuantity)
+      : Number((unitCost * validQuantity).toFixed(4));
 
-  // Convert custom product currency between USD and SYP when user's wallet currency differs
-  // Uses exact same effective sellRate as product listing & product details endpoints!
-  const exchangeRate = getEffectiveExchangeRates(settings).sellRate;
-  const smartRound = (v) => {
-    const n = Number(v) || 0;
-    if (n <= 0) return 0;
-    return n >= 1 ? Number(n.toFixed(4)) : Number(n.toFixed(8));
-  };
-  let exchangeAdjustedCost = baseCost;
-  if (isUserSyp && isCustom && !isProductSyp) {
-    // Keep decimal precision for sub-$1 per-unit items (e.g. exchange units) before multiplying by quantity
-    exchangeAdjustedCost = baseCost >= 1 ? Math.round(baseCost * exchangeRate) : Number((baseCost * exchangeRate).toFixed(4));
-    baseCost = exchangeAdjustedCost;
-    priceBeforeDiscount = priceBeforeDiscount >= 1 ? Math.round(priceBeforeDiscount * exchangeRate) : Number((priceBeforeDiscount * exchangeRate).toFixed(4));
-  } else if (!isUserSyp && isCustom && isProductSyp && exchangeRate > 0) {
-    exchangeAdjustedCost = smartRound(baseCost / exchangeRate);
-    baseCost = exchangeAdjustedCost;
-    priceBeforeDiscount = smartRound(priceBeforeDiscount / exchangeRate);
-  }
+    // Exchange / Drain product (منتج تصريف)
+    const isExchangeProduct = Boolean(activeItem?.isExchange ?? product?.isExchange);
+    const unitsPerDollar = Number(activeItem?.unitsPerDollar ?? product?.unitsPerDollar) || 1;
+    const exchangeUnitName = (activeItem?.exchangeUnitName || product?.exchangeUnitName || 'وحدة').trim();
 
-  const minProfitFloor = hasCustomUserProfit ? 0.4 : 0;
-  let calculatedSellingPrice = priceBeforeDiscount;
-  if (discountPercent > 0 && exchangeAdjustedCost > 0) {
-    const netProfit = Math.max(minProfitFloor, profitPercentage - discountPercent);
-    const discounted = (exchangeAdjustedCost >= 1
-      ? Number((exchangeAdjustedCost * (1 + netProfit / 100)).toFixed(4))
-      : Number((exchangeAdjustedCost * (1 + netProfit / 100)).toFixed(8)));
-    calculatedSellingPrice = Math.min(priceBeforeDiscount, discounted);
-  }
+    if (isExchangeProduct && unitsPerDollar > 0) {
+      const exactRateUsdTotal = validQuantity / unitsPerDollar;
+      const exactRateTotal = isUserSyp
+        ? Math.round(exactRateUsdTotal * exchangeRate)
+        : Number(exactRateUsdTotal.toFixed(4));
+      const rateUnitUsd = 1 / unitsPerDollar;
+      const rateUnitInUserCurr = isUserSyp ? rateUnitUsd * exchangeRate : rateUnitUsd;
+      // Tight relative tolerance (0.05%) ONLY to absorb 6-decimal rounding drift of (1 / unitsPerDollar)
+      const unitTolerance = Math.max(rateUnitInUserCurr * 0.0005, 1e-7);
 
-  // STOP-LOSS FLOOR PRICE: minimum profit guaranteed to admin in all circumstances
-  const floorPrice = minProfitFloor > 0
-    ? (exchangeAdjustedCost >= 1 ? Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(4)) : Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(8)))
-    : exchangeAdjustedCost;
-
-  const finalSellingPrice = Math.max(calculatedSellingPrice, floorPrice);
-
-  // Unit selling price charged to user:
-  const resolvedUnitSellingPrice = finalSellingPrice > 0
-    ? finalSellingPrice
-    : (incomingClientPrice > 0 ? incomingClientPrice : exchangeAdjustedCost);
-
-  // Unit cost from provider
-  let unitCost = exchangeAdjustedCost;
-  if (!isCustom && unitCost <= 0 && resolvedUnitSellingPrice > 0) {
-    unitCost =
-      profitPercentage > 0
-        ? (resolvedUnitSellingPrice >= 1 ? Number((resolvedUnitSellingPrice / (1 + profitPercentage / 100)).toFixed(4)) : Number((resolvedUnitSellingPrice / (1 + profitPercentage / 100)).toFixed(8)))
-        : resolvedUnitSellingPrice;
-  }
-
-  const rawParsedQty = Number(quantity);
-  const validQuantity = (!isNaN(rawParsedQty) && rawParsedQty > 0)
-    ? Number(rawParsedQty.toFixed(6))
-    : 1;
-
-  // Validate quantity against product/package minCount & maxCount
-  const rawPayload = activeItem?.rawPayload || {};
-  const rawMin =
-    rawPayload.min_count ??
-    rawPayload.minCount ??
-    rawPayload.min_qty ??
-    rawPayload.min ??
-    (rawPayload.qty_values && typeof rawPayload.qty_values === 'object' && !Array.isArray(rawPayload.qty_values) ? rawPayload.qty_values.min : null);
-  const rawMax =
-    rawPayload.max_count ??
-    rawPayload.maxCount ??
-    rawPayload.max_qty ??
-    rawPayload.max ??
-    (rawPayload.qty_values && typeof rawPayload.qty_values === 'object' && !Array.isArray(rawPayload.qty_values) ? rawPayload.qty_values.max : null);
-
-  const effectiveMin = rawMin !== null && rawMin !== undefined && Number(rawMin) > 0
-    ? Number(rawMin)
-    : (activeItem?.minCount && Number(activeItem.minCount) > 0 ? Number(activeItem.minCount) : 1);
-
-  const effectiveMax = rawMax !== null && rawMax !== undefined && Number(rawMax) > 0
-    ? Number(rawMax)
-    : (activeItem?.maxCount && Number(activeItem.maxCount) > 0 ? Number(activeItem.maxCount) : null);
-
-  const rawQtyValues = activeItem?.qtyValues || rawPayload.qty_values || rawPayload.qtyValues || null;
-  if (Array.isArray(rawQtyValues) && rawQtyValues.length > 0) {
-    const validValues = rawQtyValues.map(Number).filter((v) => !isNaN(v));
-    if (validValues.length > 0 && !validValues.some((v) => Math.abs(v - validQuantity) < 1e-6)) {
-      throw new ApiError(
-        `الكمية غير صحيحة. القيم المتاحة هي: ${validValues.join(', ')}`,
-        HTTP_STATUS.BAD_REQUEST
-      );
-    }
-  } else {
-    if (validQuantity + 1e-9 < effectiveMin) {
-      throw new ApiError(
-        `الكمية غير صحيحة. أقل كمية مسموح بها لهذا المنتج هي ${effectiveMin}`,
-        HTTP_STATUS.BAD_REQUEST
-      );
-    }
-    if (effectiveMax && validQuantity - 1e-9 > effectiveMax) {
-      throw new ApiError(
-        `الكمية غير صحيحة. أقصى كمية مسموح بها لهذا المنتج هي ${effectiveMax}`,
-        HTTP_STATUS.BAD_REQUEST
-      );
-    }
-  }
-  let totalUserPrice = isUserSyp
-    ? Math.round(resolvedUnitSellingPrice * validQuantity)
-    : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
-  let totalCost = isUserSyp
-    ? Math.round(unitCost * validQuantity)
-    : Number((unitCost * validQuantity).toFixed(4));
-
-  // Exchange / Drain product (منتج تصريف)
-  const isExchangeProduct = Boolean(activeItem?.isExchange ?? product?.isExchange);
-  const unitsPerDollar = Number(activeItem?.unitsPerDollar ?? product?.unitsPerDollar) || 1;
-  const exchangeUnitName = (activeItem?.exchangeUnitName || product?.exchangeUnitName || 'وحدة').trim();
-
-  if (isExchangeProduct && unitsPerDollar > 0) {
-    const exactRateUsdTotal = validQuantity / unitsPerDollar;
-    const exactRateTotal = isUserSyp
-      ? Math.round(exactRateUsdTotal * exchangeRate)
-      : Number(exactRateUsdTotal.toFixed(4));
-    const rateUnitUsd = 1 / unitsPerDollar;
-    const rateUnitInUserCurr = isUserSyp ? rateUnitUsd * exchangeRate : rateUnitUsd;
-    // Tight relative tolerance (0.05%) ONLY to absorb 6-decimal rounding drift of (1 / unitsPerDollar)
-    const unitTolerance = Math.max(rateUnitInUserCurr * 0.0005, 1e-7);
-
-    // Respect admin's explicit sellingPrice when it differs from 1/unitsPerDollar;
-    // otherwise use exact division (validQuantity / unitsPerDollar) to avoid 6-decimal rounding drift.
-    if (resolvedUnitSellingPrice > 0 && Math.abs(resolvedUnitSellingPrice - rateUnitInUserCurr) > unitTolerance) {
-      totalUserPrice = isUserSyp
-        ? Math.round(resolvedUnitSellingPrice * validQuantity)
-        : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
-    } else {
-      totalUserPrice = exactRateTotal;
-    }
-
-    // Always calculate real totalCost from admin's explicit originalPrice (unitCost) — NEVER snap it to totalUserPrice when unitCost < sellingPrice!
-    if (hasExplicitCustomCost && unitCost >= 0) {
-      if (unitCost === 0) {
-        totalCost = 0;
-      } else if (resolvedUnitSellingPrice > 0 && unitCost < resolvedUnitSellingPrice) {
-        totalCost = isUserSyp
-          ? Math.round(unitCost * validQuantity)
-          : Number((unitCost * validQuantity).toFixed(4));
-        if (totalCost >= totalUserPrice) {
-          const ratio = unitCost / resolvedUnitSellingPrice;
-          totalCost = isUserSyp
-            ? Math.round(totalUserPrice * ratio)
-            : Number((totalUserPrice * ratio).toFixed(4));
-        }
-      } else if (Math.abs(unitCost - rateUnitInUserCurr) <= unitTolerance) {
-        totalCost = exactRateTotal;
+      // Respect admin's explicit sellingPrice when it differs from 1/unitsPerDollar;
+      // otherwise use exact division (validQuantity / unitsPerDollar) to avoid 6-decimal rounding drift.
+      if (resolvedUnitSellingPrice > 0 && Math.abs(resolvedUnitSellingPrice - rateUnitInUserCurr) > unitTolerance) {
+        totalUserPrice = isUserSyp
+          ? Math.round(resolvedUnitSellingPrice * validQuantity)
+          : Number((resolvedUnitSellingPrice * validQuantity).toFixed(4));
       } else {
-        totalCost = isUserSyp
-          ? Math.round(unitCost * validQuantity)
-          : Number((unitCost * validQuantity).toFixed(4));
+        totalUserPrice = exactRateTotal;
       }
-    } else {
-      totalCost = exactRateTotal;
-    }
 
-    finalProductName = `${finalProductName} (${validQuantity} ${exchangeUnitName})`;
-  }
-  const profit = isUserSyp
-    ? Math.max(0, Math.round(totalUserPrice - totalCost))
-    : Number(Math.max(0, totalUserPrice - totalCost).toFixed(4));
-  const actualProfitPercentage = totalCost > 0
-    ? Number((((totalUserPrice - totalCost) / totalCost) * 100).toFixed(2))
-    : profitPercentage;
-
-  if (isCustom) {
-    console.log('[CUSTOM ORDER PRICING]:', {
-      productId: activeItem?._id?.toString() || productId,
-      name: finalProductName,
-      dbOriginalPrice: activeItem?.originalPrice,
-      dbSellingPrice: activeItem?.sellingPrice,
-      dbPrice: activeItem?.price,
-      isExchange: isExchangeProduct,
-      isUserSyp,
-      isProductSyp,
-      unitCost,
-      resolvedUnitSellingPrice,
-      validQuantity,
-      totalCost,
-      totalUserPrice,
-      profit,
-    });
-  }
-
-  // 3. Verify valid price & user balance
-  if (isNaN(totalUserPrice) || totalUserPrice <= 0) {
-    throw new ApiError('سعر المنتج غير مضبوط بشكل صحيح، يرجى التواصل مع الإدارة', HTTP_STATUS.BAD_REQUEST);
-  }
-
-  const currentBalance = user.balance || 0;
-  if (currentBalance < totalUserPrice) {
-    throw new ApiError(
-      `الرصيد غير كافٍ. رصيدك الحالي هو ${currentBalance.toFixed(2)} ${effectiveCurrency} والمطلوب ${totalUserPrice.toFixed(2)} ${effectiveCurrency}`,
-      HTTP_STATUS.BAD_REQUEST
-    );
-  }
-
-  // 4. Atomically deduct user balance and update metrics (Prevents race conditions)
-  const deductedUser = await User.findOneAndUpdate(
-    { _id: user._id, balance: { $gte: totalUserPrice } },
-    {
-      $inc: {
-        balance: -totalUserPrice,
-        totalSpent: totalUserPrice,
-        totalProfit: profit,
-      },
-    },
-    { new: true }
-  );
-
-  if (!deductedUser) {
-    const freshUser = await User.findById(user._id).select('balance');
-    const actualBal = freshUser?.balance || 0;
-    throw new ApiError(
-      `الرصيد غير كافٍ. رصيدك الحالي هو ${actualBal.toFixed(2)} ${effectiveCurrency} والمطلوب ${totalUserPrice.toFixed(2)} ${effectiveCurrency}`,
-      HTTP_STATUS.BAD_REQUEST
-    );
-  }
-  balanceDeducted = true;
-
-  const previousBalance = Number((deductedUser.balance + totalUserPrice).toFixed(4));
-  const newBalance = deductedUser.balance;
-
-  // 5. Generate clean 6 to 7 digit unique order ID
-  const orderId = await generateShortOrderId();
-
-  // Create initial Transaction record so every balance debit has a visible ledger entry
-  const transaction = await Transaction.create({
-    userId: user._id,
-    type: 'purchase',
-    currency: user.currency || 'USD',
-    amount: totalUserPrice,
-    costPrice: totalCost,
-    profit,
-    productName: finalProductName,
-    targetId: targetId || '',
-    orderId,
-    previousBalance,
-    newBalance,
-    note: `شراء: ${finalProductName} (${targetId || 'رقم الحساب'})`,
-  });
-
-  // Sanitize extraFields keys to prevent BSON key errors on dots or leading '$'
-  const sanitizedExtraFields = {};
-  if (extraFields && typeof extraFields === 'object') {
-    for (const [k, v] of Object.entries(extraFields)) {
-      const cleanKey = String(k).replace(/\./g, '…').replace(/^\$/, '').trim();
-      if (cleanKey) sanitizedExtraFields[cleanKey] = v;
-    }
-  }
-
-  // 6. Dispatch order to external Provider API (SW Games / Brand1Card / Auto1Card)
-  const basePayload = {
-    externalId: activeItem?.externalId || packageId || product?.externalId,
-    targetId: targetId || '',
-    costPrice: totalCost,
-    quantity: validQuantity,
-    extraFields: sanitizedExtraFields,
-  };
-
-  const isCustomProvider = source === 'custom' || activeItem?.source === 'custom';
-
-  let dispatchResult = {
-    success: true,
-    status: isCustomProvider ? 'pending' : 'processing',
-    providerPayload: isCustomProvider
-      ? {
-        isManual: true,
-        provider: 'مزودي الخاص',
-        targetId: targetId || '',
-        quantity: validQuantity,
-        extraFields: sanitizedExtraFields,
+      // Always calculate real totalCost from admin's explicit originalPrice (unitCost) — NEVER snap it to totalUserPrice when unitCost < sellingPrice!
+      if (hasExplicitCustomCost && unitCost >= 0) {
+        if (unitCost === 0) {
+          totalCost = 0;
+        } else if (resolvedUnitSellingPrice > 0 && unitCost < resolvedUnitSellingPrice) {
+          totalCost = isUserSyp
+            ? Math.round(unitCost * validQuantity)
+            : Number((unitCost * validQuantity).toFixed(4));
+          if (totalCost >= totalUserPrice) {
+            const ratio = unitCost / resolvedUnitSellingPrice;
+            totalCost = isUserSyp
+              ? Math.round(totalUserPrice * ratio)
+              : Number((totalUserPrice * ratio).toFixed(4));
+          }
+        } else if (Math.abs(unitCost - rateUnitInUserCurr) <= unitTolerance) {
+          totalCost = exactRateTotal;
+        } else {
+          totalCost = isUserSyp
+            ? Math.round(unitCost * validQuantity)
+            : Number((unitCost * validQuantity).toFixed(4));
+        }
+      } else {
+        totalCost = exactRateTotal;
       }
-      : basePayload,
-    providerResponse: isCustomProvider
-      ? { message: 'طلب قيد المعالجة اليدوية من قبل إدارة المتجر', assignedAt: new Date() }
-      : null,
-    providerOrderId: isCustomProvider ? orderId : null,
-  };
 
-  if (!isCustomProvider) {
-    try {
-      dispatchResult = await dispatchProviderOrder({
-        product: activeItem || product,
-        orderId,
-        targetId,
-        quantity: validQuantity,
-        extraFields,
-        user,
+      finalProductName = `${finalProductName} (${validQuantity} ${exchangeUnitName})`;
+    }
+    const profit = isUserSyp
+      ? Math.max(0, Math.round(totalUserPrice - totalCost))
+      : Number(Math.max(0, totalUserPrice - totalCost).toFixed(4));
+    const actualProfitPercentage = totalCost > 0
+      ? Number((((totalUserPrice - totalCost) / totalCost) * 100).toFixed(2))
+      : profitPercentage;
+
+    if (isCustom) {
+      console.log('[CUSTOM ORDER PRICING]:', {
+        productId: activeItem?._id?.toString() || productId,
+        name: finalProductName,
+        dbOriginalPrice: activeItem?.originalPrice,
+        dbSellingPrice: activeItem?.sellingPrice,
+        dbPrice: activeItem?.price,
+        isExchange: isExchangeProduct,
+        isUserSyp,
+        isProductSyp,
+        unitCost,
+        resolvedUnitSellingPrice,
+        validQuantity,
+        totalCost,
+        totalUserPrice,
+        profit,
       });
-    } catch (dispErr) {
-      console.error('Provider dispatch exception:', dispErr);
-      dispatchResult = {
-        success: false,
-        status: 'failed',
-        providerPayload: basePayload,
-        providerResponse: { error: dispErr.message },
-        providerOrderId: null,
-        errorMessage: mapProviderUserErrorMessage(dispErr.message),
-      };
     }
-  }
 
-  // 7. Handle Provider Failure with Immediate Atomic Refund & Full Ledger Entry
-  if (!dispatchResult.success) {
-    // Atomically restore user balance deduction immediately (Atomic Refund)
-    const refundedUser = await User.findByIdAndUpdate(
-      user._id,
+    // 3. Verify valid price & user balance
+    if (isNaN(totalUserPrice) || totalUserPrice <= 0) {
+      throw new ApiError('سعر المنتج غير مضبوط بشكل صحيح، يرجى التواصل مع الإدارة', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    const currentBalance = user.balance || 0;
+    if (currentBalance < totalUserPrice) {
+      throw new ApiError(
+        `الرصيد غير كافٍ. رصيدك الحالي هو ${currentBalance.toFixed(2)} ${effectiveCurrency} والمطلوب ${totalUserPrice.toFixed(2)} ${effectiveCurrency}`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+
+    // 4. Atomically deduct user balance and update metrics (Prevents race conditions)
+    const deductedUser = await User.findOneAndUpdate(
+      { _id: user._id, balance: { $gte: totalUserPrice } },
       {
         $inc: {
-          balance: totalUserPrice,
-          totalSpent: -totalUserPrice,
-          totalProfit: -profit,
+          balance: -totalUserPrice,
+          totalSpent: totalUserPrice,
+          totalProfit: profit,
         },
       },
       { new: true }
     );
 
-    const refundPrevBalance = Number((refundedUser.balance - totalUserPrice).toFixed(4));
-    const refundNewBalance = refundedUser.balance;
+    if (!deductedUser) {
+      const freshUser = await User.findById(user._id).select('balance');
+      const actualBal = freshUser?.balance || 0;
+      throw new ApiError(
+        `الرصيد غير كافٍ. رصيدك الحالي هو ${actualBal.toFixed(2)} ${effectiveCurrency} والمطلوب ${totalUserPrice.toFixed(2)} ${effectiveCurrency}`,
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+    balanceDeducted = true;
 
-    // Create a corresponding refund transaction so ledger is 100% balanced
-    await Transaction.create({
+    const previousBalance = Number((deductedUser.balance + totalUserPrice).toFixed(4));
+    const newBalance = deductedUser.balance;
+
+    // 5. Generate clean 6 to 7 digit unique order ID
+    const orderId = await generateShortOrderId();
+
+    // Create initial Transaction record so every balance debit has a visible ledger entry
+    const transaction = await Transaction.create({
       userId: user._id,
-      type: 'refund',
+      type: 'purchase',
       currency: user.currency || 'USD',
       amount: totalUserPrice,
       costPrice: totalCost,
-      profit: 0,
-      productName: finalProductName,
-      targetId: targetId || '',
-      orderId,
-      previousBalance: refundPrevBalance,
-      newBalance: refundNewBalance,
-      note: `استرجاع فوري: فشل تنفيذ الطلب #${orderId} من المزود (${dispatchResult.failureReason || 'رفض المزود'})`,
-    });
-
-    // Create Order Record with 'failed' status and rich diagnostic evidence for transparency
-    await Order.create({
-      orderId,
-      userId: user._id,
-      productId: activeItem?._id || product?._id || null,
-      productName: finalProductName,
-      category: finalCategory,
-      image: finalImage,
-      targetId: targetId || '',
-      extraFields,
-      quantity: validQuantity,
-      source,
-      costPrice: totalCost,
-      userPrice: totalUserPrice,
-      profit: 0,
-      profitPercentage: actualProfitPercentage,
-      discountPercent,
-      currency: effectiveCurrency,
-      status: 'failed',
-      refunded: true,
-      providerOrderId: dispatchResult.providerOrderId || '',
-      providerPayload: dispatchResult.providerPayload || basePayload,
-      providerResponse: dispatchResult.providerResponse || null,
-      failureReason: dispatchResult.failureReason || dispatchResult.errorMessage || '',
-      errorPhase: dispatchResult.errorPhase || '',
-      errorDetails: dispatchResult.errorDetails || null,
-      providerVerification: dispatchResult.providerVerification || '',
-      httpStatusCode: dispatchResult.statusCode || null,
-    });
-
-    const userFacingError =
-      dispatchResult.userMessage ||
-      dispatchResult.errorMessage ||
-      'حدث خطأ حاول لاحقا';
-    throw new ApiError(userFacingError, HTTP_STATUS.BAD_REQUEST);
-  }
-
-  // 8. Create Order Record with full execution details (Successful / Processing Order)
-  let order;
-  const initialStatus = dispatchResult.status || 'processing';
-  const isImmediatelyCompleted = initialStatus === 'completed';
-  const purchaseSec = isImmediatelyCompleted
-    ? Math.max(1, Math.round((Date.now() - (typeof startTime !== 'undefined' ? startTime : Date.now())) / 1000))
-    : null;
-  const purchaseText = purchaseSec ? formatDurationArabic(purchaseSec) : '';
-
-  try {
-    order = await Order.create({
-      orderId,
-      userId: user._id,
-      productId: activeItem?._id || product?._id || null,
-      productName: finalProductName,
-      category: finalCategory,
-      image: finalImage,
-      targetId: targetId || '',
-      extraFields: sanitizedExtraFields,
-      quantity: validQuantity,
-      source,
-      costPrice: totalCost,
-      userPrice: totalUserPrice,
       profit,
-      profitPercentage: actualProfitPercentage,
-      discountPercent,
-      currency: effectiveCurrency,
-      status: initialStatus,
-      completedAt: isImmediatelyCompleted ? new Date() : null,
-      executionDurationSeconds: purchaseSec,
-      executionDurationText: purchaseText,
-      providerOrderId: dispatchResult.providerOrderId || '',
-      providerPayload: dispatchResult.providerPayload || basePayload,
-      providerResponse: dispatchResult.providerResponse || null,
+      productName: finalProductName,
+      targetId: targetId || '',
+      orderId,
+      previousBalance,
+      newBalance,
+      note: `شراء: ${finalProductName} (${targetId || 'رقم الحساب'})`,
     });
-  } catch (orderCreateErr) {
-    console.error('[CRITICAL ORDER CREATE ERROR]: Failed to persist full order after dispatch:', orderCreateErr);
-    // Emergency rescue: create order with minimal valid schema to ensure order is NEVER lost
+
+    // Sanitize extraFields keys to prevent BSON key errors on dots or leading '$'
+    const sanitizedExtraFields = {};
+    if (extraFields && typeof extraFields === 'object') {
+      for (const [k, v] of Object.entries(extraFields)) {
+        const cleanKey = String(k).replace(/\./g, '…').replace(/^\$/, '').trim();
+        if (cleanKey) sanitizedExtraFields[cleanKey] = v;
+      }
+    }
+
+    // 6. Dispatch order to external Provider API (SW Games / Brand1Card / Auto1Card)
+    const basePayload = {
+      externalId: activeItem?.externalId || packageId || product?.externalId,
+      targetId: targetId || '',
+      costPrice: totalCost,
+      quantity: validQuantity,
+      extraFields: sanitizedExtraFields,
+    };
+
+    const isCustomProvider = source === 'custom' || activeItem?.source === 'custom';
+
+    let dispatchResult = {
+      success: true,
+      status: isCustomProvider ? 'pending' : 'processing',
+      providerPayload: isCustomProvider
+        ? {
+          isManual: true,
+          provider: 'مزودي الخاص',
+          targetId: targetId || '',
+          quantity: validQuantity,
+          extraFields: sanitizedExtraFields,
+        }
+        : basePayload,
+      providerResponse: isCustomProvider
+        ? { message: 'طلب قيد المعالجة اليدوية من قبل إدارة المتجر', assignedAt: new Date() }
+        : null,
+      providerOrderId: isCustomProvider ? orderId : null,
+    };
+
+    if (!isCustomProvider) {
+      try {
+        dispatchResult = await dispatchProviderOrder({
+          product: activeItem || product,
+          orderId,
+          targetId,
+          quantity: validQuantity,
+          extraFields,
+          user,
+        });
+      } catch (dispErr) {
+        console.error('Provider dispatch exception:', dispErr);
+        dispatchResult = {
+          success: false,
+          status: 'failed',
+          providerPayload: basePayload,
+          providerResponse: { error: dispErr.message },
+          providerOrderId: null,
+          errorMessage: mapProviderUserErrorMessage(dispErr.message),
+        };
+      }
+    }
+
+    // 7. Handle Provider Failure with Immediate Atomic Refund & Full Ledger Entry
+    if (!dispatchResult.success) {
+      // Atomically restore user balance deduction immediately (Atomic Refund)
+      const refundedUser = await User.findByIdAndUpdate(
+        user._id,
+        {
+          $inc: {
+            balance: totalUserPrice,
+            totalSpent: -totalUserPrice,
+            totalProfit: -profit,
+          },
+        },
+        { new: true }
+      );
+
+      const refundPrevBalance = Number((refundedUser.balance - totalUserPrice).toFixed(4));
+      const refundNewBalance = refundedUser.balance;
+
+      // Create a corresponding refund transaction so ledger is 100% balanced
+      await Transaction.create({
+        userId: user._id,
+        type: 'refund',
+        currency: user.currency || 'USD',
+        amount: totalUserPrice,
+        costPrice: totalCost,
+        profit: 0,
+        productName: finalProductName,
+        targetId: targetId || '',
+        orderId,
+        previousBalance: refundPrevBalance,
+        newBalance: refundNewBalance,
+        note: `استرجاع فوري: فشل تنفيذ الطلب #${orderId} من المزود (${dispatchResult.failureReason || 'رفض المزود'})`,
+      });
+
+      // Create Order Record with 'failed' status and rich diagnostic evidence for transparency
+      await Order.create({
+        orderId,
+        userId: user._id,
+        productId: activeItem?._id || product?._id || null,
+        productName: finalProductName,
+        category: finalCategory,
+        image: finalImage,
+        targetId: targetId || '',
+        extraFields,
+        quantity: validQuantity,
+        source,
+        costPrice: totalCost,
+        userPrice: totalUserPrice,
+        profit: 0,
+        profitPercentage: actualProfitPercentage,
+        discountPercent,
+        currency: effectiveCurrency,
+        status: 'failed',
+        refunded: true,
+        providerOrderId: dispatchResult.providerOrderId || '',
+        providerPayload: dispatchResult.providerPayload || basePayload,
+        providerResponse: dispatchResult.providerResponse || null,
+        failureReason: dispatchResult.failureReason || dispatchResult.errorMessage || '',
+        errorPhase: dispatchResult.errorPhase || '',
+        errorDetails: dispatchResult.errorDetails || null,
+        providerVerification: dispatchResult.providerVerification || '',
+        httpStatusCode: dispatchResult.statusCode || null,
+      });
+
+      const userFacingError =
+        dispatchResult.userMessage ||
+        dispatchResult.errorMessage ||
+        'حدث خطأ حاول لاحقا';
+      throw new ApiError(userFacingError, HTTP_STATUS.BAD_REQUEST);
+    }
+
+    // 8. Create Order Record with full execution details (Successful / Processing Order)
+    let order;
+    const initialStatus = dispatchResult.status || 'processing';
+    const isImmediatelyCompleted = initialStatus === 'completed';
+    const purchaseSec = isImmediatelyCompleted
+      ? Math.max(1, Math.round((Date.now() - (typeof startTime !== 'undefined' ? startTime : Date.now())) / 1000))
+      : null;
+    const purchaseText = purchaseSec ? formatDurationArabic(purchaseSec) : '';
+
     try {
       order = await Order.create({
         orderId,
         userId: user._id,
-        productName: finalProductName || 'طلب شراء ألعاب',
-        category: finalCategory || 'ألعاب',
+        productId: activeItem?._id || product?._id || null,
+        productName: finalProductName,
+        category: finalCategory,
+        image: finalImage,
         targetId: targetId || '',
-        quantity: validQuantity || 1,
-        source: source || 'custom',
-        costPrice: totalCost || 0,
-        userPrice: totalUserPrice || 0,
-        profit: profit || 0,
-        currency: effectiveCurrency || '$',
+        extraFields: sanitizedExtraFields,
+        quantity: validQuantity,
+        source,
+        costPrice: totalCost,
+        userPrice: totalUserPrice,
+        profit,
+        profitPercentage: actualProfitPercentage,
+        discountPercent,
+        currency: effectiveCurrency,
         status: initialStatus,
         completedAt: isImmediatelyCompleted ? new Date() : null,
+        executionDurationSeconds: purchaseSec,
+        executionDurationText: purchaseText,
         providerOrderId: dispatchResult.providerOrderId || '',
         providerPayload: dispatchResult.providerPayload || basePayload,
         providerResponse: dispatchResult.providerResponse || null,
       });
-    } catch (rescueErr) {
-      console.error('[FATAL ORDER RESCUE ERROR]:', rescueErr);
+    } catch (orderCreateErr) {
+      console.error('[CRITICAL ORDER CREATE ERROR]: Failed to persist full order after dispatch:', orderCreateErr);
+      // Emergency rescue: create order with minimal valid schema to ensure order is NEVER lost
+      try {
+        order = await Order.create({
+          orderId,
+          userId: user._id,
+          productName: finalProductName || 'طلب شراء ألعاب',
+          category: finalCategory || 'ألعاب',
+          targetId: targetId || '',
+          quantity: validQuantity || 1,
+          source: source || 'custom',
+          costPrice: totalCost || 0,
+          userPrice: totalUserPrice || 0,
+          profit: profit || 0,
+          currency: effectiveCurrency || '$',
+          status: initialStatus,
+          completedAt: isImmediatelyCompleted ? new Date() : null,
+          providerOrderId: dispatchResult.providerOrderId || '',
+          providerPayload: dispatchResult.providerPayload || basePayload,
+          providerResponse: dispatchResult.providerResponse || null,
+        });
+      } catch (rescueErr) {
+        console.error('[FATAL ORDER RESCUE ERROR]:', rescueErr);
+      }
     }
-  }
 
-  // Notify Admin if order is from custom provider or pending manual processing
-  const shouldNotifyAdmin =
-    isCustomProvider ||
-    initialStatus === 'pending' ||
-    dispatchResult?.status === 'pending' ||
-    dispatchResult?.providerPayload?.isManual === true ||
-    !['roya_usd', 'roya_syp', 'brand1card', 'sw_games'].includes(source);
+    // Notify Admin if order is from custom provider or pending manual processing
+    const shouldNotifyAdmin =
+      isCustomProvider ||
+      initialStatus === 'pending' ||
+      dispatchResult?.status === 'pending' ||
+      dispatchResult?.providerPayload?.isManual === true ||
+      !['roya_usd', 'roya_syp', 'brand1card', 'sw_games'].includes(source);
 
-  if (shouldNotifyAdmin) {
-    sendAdminNotification({
-      title: 'طلب جديد',
-      body: `طلب ${finalProductName} #${orderId} - القيمة: ${totalUserPrice} ${effectiveCurrency}`,
-      data: {
-        orderId: String(orderId),
-        type: 'custom_order',
-        productName: String(finalProductName),
-        userPrice: String(totalUserPrice),
-        currency: String(effectiveCurrency),
+    if (shouldNotifyAdmin) {
+      sendAdminNotification({
+        title: 'طلب جديد',
+        body: `طلب ${finalProductName} #${orderId} - القيمة: ${totalUserPrice} ${effectiveCurrency}`,
+        data: {
+          orderId: String(orderId),
+          type: 'custom_order',
+          productName: String(finalProductName),
+          userPrice: String(totalUserPrice),
+          currency: String(effectiveCurrency),
+        },
+      }).catch((err) => console.error('[Order Notification Error]:', err));
+    }
+
+    // 9. Award Cashback Coins upon successful purchase
+    let coinsAwarded = 0;
+    try {
+      const isCashbackActive = settings.isCashbackActive !== false;
+      const cashbackPercentage = Number(settings.cashbackPercentage) || 0;
+      const coinsPerDollar = Number(settings.coinsPerDollar) || 100;
+      const exchangeRate = Number(settings.exchangeRateUsdToSyp) || 15000;
+
+      if (isCashbackActive && cashbackPercentage > 0) {
+        let spentInUsd = totalUserPrice;
+        if (effectiveCurrency === 'ل.س' || effectiveCurrency === 'SYP' || user.currency === 'SYP') {
+          spentInUsd = totalUserPrice / exchangeRate;
+        }
+        const rawCoins = spentInUsd * (cashbackPercentage / 100);
+        coinsAwarded = Number((Math.round(rawCoins * 10) / 10).toFixed(1));
+
+
+        if (coinsAwarded > 0) {
+          user.coins = Number(((user.coins || 0) + coinsAwarded).toFixed(1));
+          await user.save();
+
+          order.coinsEarned = coinsAwarded;
+          await order.save();
+        }
+      }
+    } catch (coinErr) {
+      console.error('[Cashback Award Error]:', coinErr);
+    }
+
+    clearAdminOrdersCache();
+    return {
+      order: enrichOrderWithInvoiceMeta(order),
+      transaction: transaction.toJSON(),
+      user: {
+        id: user._id,
+        balance: user.balance,
+        coins: user.coins || 0,
+        totalSpent: user.totalSpent,
+        totalProfit: user.totalProfit,
       },
-    }).catch((err) => console.error('[Order Notification Error]:', err));
-  }
-
-  // 9. Award Cashback Coins upon successful purchase
-  let coinsAwarded = 0;
-  try {
-    const isCashbackActive = settings.isCashbackActive !== false;
-    const cashbackPercentage = Number(settings.cashbackPercentage) || 0;
-    const coinsPerDollar = Number(settings.coinsPerDollar) || 100;
-    const exchangeRate = Number(settings.exchangeRateUsdToSyp) || 15000;
-
-    if (isCashbackActive && cashbackPercentage > 0) {
-      let spentInUsd = totalUserPrice;
-      if (effectiveCurrency === 'ل.س' || effectiveCurrency === 'SYP' || user.currency === 'SYP') {
-        spentInUsd = totalUserPrice / exchangeRate;
-      }
-      const rawCoins = spentInUsd * (cashbackPercentage / 100);
-      coinsAwarded = Number((Math.round(rawCoins * 10) / 10).toFixed(1));
-
-
-      if (coinsAwarded > 0) {
-        user.coins = Number(((user.coins || 0) + coinsAwarded).toFixed(1));
-        await user.save();
-
-        order.coinsEarned = coinsAwarded;
-        await order.save();
-      }
-    }
-  } catch (coinErr) {
-    console.error('[Cashback Award Error]:', coinErr);
-  }
-
-  clearAdminOrdersCache();
-  return {
-    order: enrichOrderWithInvoiceMeta(order),
-    transaction: transaction.toJSON(),
-    user: {
-      id: user._id,
-      balance: user.balance,
-      coins: user.coins || 0,
-      totalSpent: user.totalSpent,
-      totalProfit: user.totalProfit,
-    },
-    coinsAwarded,
-  };
+      coinsAwarded,
+    };
   } catch (err) {
     if (!balanceDeducted) {
       releaseLocks();

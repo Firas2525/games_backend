@@ -144,6 +144,46 @@ const userSchema = new mongoose.Schema(
       default: '',
       trim: true,
     },
+    // Partner / Developer API Access
+    apiAccessStatus: {
+      type: String,
+      enum: ['none', 'pending', 'approved', 'rejected', 'revoked'],
+      default: 'none',
+      index: true,
+    },
+    apiKey: {
+      type: String,
+      default: null,
+      unique: true,
+      sparse: true,
+      index: true,
+    },
+    apiRequestNote: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    apiRejectionReason: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    apiRequestedAt: {
+      type: Date,
+      default: null,
+    },
+    apiApprovedAt: {
+      type: Date,
+      default: null,
+    },
+    apiLastUsedAt: {
+      type: Date,
+      default: null,
+    },
+    apiRequestsCount: {
+      type: Number,
+      default: 0,
+    },
   },
   {
     timestamps: true,
@@ -157,6 +197,7 @@ const userSchema = new mongoose.Schema(
         ret.verificationStatus = ret.verificationStatus || (ret.isVerified ? 'verified' : 'unverified');
         ret.verificationRejectionReason = ret.verificationRejectionReason || '';
         ret.verificationDocumentUrl = ret.verificationDocumentUrl || '';
+        ret.apiAccessStatus = ret.apiAccessStatus || 'none';
         const levelData = calculateLevelInfo(ret.totalSpent || 0, ret.manualLevel || 'auto');
         Object.assign(ret, levelData);
         delete ret._id;
@@ -164,6 +205,7 @@ const userSchema = new mongoose.Schema(
         delete ret.password;
         delete ret.twoFactorSecret;
         delete ret.twoFactorTempSecret;
+        delete ret.apiKey;
         return ret;
       },
     },

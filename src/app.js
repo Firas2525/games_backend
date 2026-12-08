@@ -20,6 +20,7 @@ import favoritesRoutes from './modules/favorites/favorites.routes.js';
 import salaryWithdrawalsRoutes from './modules/salary_withdrawals/salaryWithdrawal.routes.js';
 import verificationRoutes from './modules/verification/verification.routes.js';
 import competitionsRoutes from './modules/competitions/competitions.routes.js';
+import partnerRoutes from './modules/partner/partner.routes.js';
 import { auditLogMiddleware } from './middlewares/auditLog.middleware.js';
 import { notFoundHandler, globalErrorHandler } from './middlewares/error.middleware.js';
 import { ApiResponse } from './utils/apiResponse.js';
@@ -238,6 +239,7 @@ app.use('/api/v1/favorites', favoritesRoutes);
 app.use('/api/v1/salary-withdrawals', salaryWithdrawalsRoutes);
 app.use('/api/v1/verification', verificationRoutes);
 app.use('/api/v1/competitions', competitionsRoutes);
+app.use('/api/v1/partner', partnerRoutes);
 
 // Error handlers
 app.use(notFoundHandler);
