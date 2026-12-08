@@ -2,14 +2,15 @@ import crypto from 'crypto';
 import mongoose from 'mongoose';
 import { User } from '../users/users.model.js';
 import { Order } from '../orders/orders.model.js';
-import { Product } from '../products/products.model.js';
 import { asyncHandler } from '../../utils/asyncHandler.js';
 import { ApiResponse } from '../../utils/apiResponse.js';
 import { ApiError } from '../../utils/apiError.js';
 import { HTTP_STATUS } from '../../constants/httpStatusCodes.js';
+import { serverCache } from '../../utils/memoryCache.js';
 import * as productsService from '../products/products.service.js';
 import * as ordersService from '../orders/orders.service.js';
 import { sendAdminNotification, sendDirectUserNotification } from '../../config/firebaseAdmin.js';
+import { invalidatePartnerAuthCache } from './partner.middleware.js';
 
 const generateUniqueApiKey = async () => {
   for (let i = 0; i < 10; i++) {
@@ -33,54 +34,210 @@ const extractUserCustomProfit = (user) => {
   return null;
 };
 
-const sanitizeProductForPartner = (p) => {
-  if (!p || typeof p !== 'object') return p;
-  const copy = { ...p };
-  delete copy.originalPrice;
-  delete copy.costPrice;
-  delete copy.rawPayload;
-  delete copy.providerName;
-  delete copy.providerImage;
-  delete copy.profitPercentage;
-  delete copy.isCategoryOverridden;
-  delete copy.isNameOverridden;
-  delete copy.isImageOverridden;
-  delete copy.customName;
-  delete copy.customImage;
-  delete copy.__v;
-  if (copy._id && !copy.id) {
-    copy.id = String(copy._id);
+// =====================================================================
+// Provider Confidentiality & Privacy Sanitizers
+// Ensures NO upstream provider names, IDs, domains, or raw payloads
+// ever leak in any Partner API response.
+// =====================================================================
+
+const MEDIA_SECRET_KEY = crypto
+  .createHash('sha256')
+  .update(
+    process.env.JWT_SECRET ||
+      process.env.PARTNER_MEDIA_SECRET ||
+      'gold_sm_partner_media_secret_v1'
+  )
+  .digest();
+
+const UPSTREAM_HOST_REGEX =
+  /(sw-games\.net|sw-games|brand-one-card\.com|brand1-card\.com|brand1card|auto1card\.com|auto1card|syria-card|syriacard|znet\.tr|127\.0\.0\.1:8000)/i;
+
+const PROVIDER_URL_REGEX =
+  /https?:\/\/[^\s"'<>]*?(?:sw-games\.net|brand-one-card\.com|brand1-card\.com|auto1card\.com|syria-card|znet\.tr)[^\s"'<>]*/gi;
+
+const PROVIDER_KEYWORD_REGEX =
+  /(\u0631\u0624\u064a\u0627\s*\u062f\u0648\u0644\u0627\u0631|\u0631\u0624\u064a\u0627\s*\u0644\u064a\u0631\u0629|\u0623\u0644\u0639\u0627\u0628\s*\u0631\u0624\u064a\u0627|\u0631\u0624\u064a\u0627|\u0628\u0631\u0627\u0646\u062f\s*\u0648\u0646\s*\u0643\u0627\u0631\u062f|\u0633\u064a\u0631\u064a\u0627\s*\u0643\u0627\u0631\u062f|\u0645\u0632\u0648\u062f\u064a\s*\u0627\u0644\u062e\u0627\u0635|sw-games(?:\.net)?|sw_games|roya_usd|roya_syp|roya|brand-one-card(?:\.com)?|brand1-card(?:\.com)?|brand1card|brand\s+one\s+card|auto1card|syria_card|syriacard|syria\s+card)/gi;
+
+const scrubProviderText = (val, { emptyOnMatch = false } = {}) => {
+  if (val === null || val === undefined) return '';
+  let text = String(val);
+  if (!text) return '';
+
+  text = text.replace(PROVIDER_URL_REGEX, emptyOnMatch ? '' : '[link]');
+  text = text.replace(PROVIDER_KEYWORD_REGEX, emptyOnMatch ? '' : 'المتجر');
+  text = text.replace(/\s{2,}/g, ' ').trim();
+  return text;
+};
+
+const encryptMediaToken = (targetUrl) => {
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', MEDIA_SECRET_KEY, iv);
+  const encrypted = Buffer.concat([
+    cipher.update(String(targetUrl), 'utf8'),
+    cipher.final(),
+  ]);
+  const authTag = cipher.getAuthTag();
+  return Buffer.concat([iv, authTag, encrypted]).toString('base64url');
+};
+
+const decryptMediaToken = (token) => {
+  const raw = Buffer.from(String(token || ''), 'base64url');
+  if (raw.length < 29) {
+    throw new Error('Invalid media token');
   }
-  delete copy._id;
-  return copy;
+  const iv = raw.subarray(0, 12);
+  const authTag = raw.subarray(12, 28);
+  const ciphertext = raw.subarray(28);
+  const decipher = crypto.createDecipheriv('aes-256-gcm', MEDIA_SECRET_KEY, iv);
+  decipher.setAuthTag(authTag);
+  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
+  return decrypted.toString('utf8');
 };
 
-const sanitizePackageForPartner = (pkg) => {
-  if (!pkg || typeof pkg !== 'object') return pkg;
-  const copy = { ...pkg };
-  delete copy.originalPrice;
-  delete copy.costPrice;
-  return copy;
+const maskProviderImageUrl = (url, req) => {
+  if (!url || typeof url !== 'string') return '';
+  const trimmed = url.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('data:image/')) return trimmed;
+
+  if (UPSTREAM_HOST_REGEX.test(trimmed)) {
+    try {
+      const token = encryptMediaToken(trimmed);
+      return `${getPublicBaseUrl(req)}/media/${token}`;
+    } catch (_) {
+      return '';
+    }
+  }
+  return trimmed;
 };
 
-const sanitizeOrderForPartner = (o) => {
-  if (!o || typeof o !== 'object') return o;
+const sanitizeProductForPartner = (p, req) => {
+  if (!p || typeof p !== 'object') return p;
+  const rawName = scrubProviderText(p.name || '', { emptyOnMatch: true });
+  const rawCat = scrubProviderText(p.category || '', { emptyOnMatch: true });
+  const rawSubCat = scrubProviderText(p.subCategoryName || '', { emptyOnMatch: true });
+
   return {
-    id: o.id || o._id || null,
-    orderId: o.orderId,
-    productId: o.productId?._id || o.productId || null,
-    productName: o.productName,
-    category: o.category || '',
-    status: o.status,
+    id: String(p.id || p._id || ''),
+    name: rawName || scrubProviderText(p.name || ''),
+    category: rawCat || rawSubCat || rawName || '',
+    mainCategory: p.mainCategory || '',
+    subCategoryId: p.subCategoryId ? String(p.subCategoryId) : null,
+    subCategoryName: rawSubCat,
+    image: maskProviderImageUrl(p.image || '', req),
+    price: Number(p.price ?? p.sellingPrice ?? 0),
+    priceBeforeDiscount:
+      p.priceBeforeDiscount !== null && p.priceBeforeDiscount !== undefined
+        ? Number(p.priceBeforeDiscount)
+        : null,
+    discountPercent: Number(p.discountPercent || 0),
+    currency: p.currency || '$',
+    isAvailable: p.isAvailable !== false,
+    minCount: p.minCount ?? 1,
+    maxCount: p.maxCount ?? null,
+    qtyValues: Array.isArray(p.qtyValues) ? p.qtyValues : null,
+    isExchange: Boolean(p.isExchange),
+    exchangeUnitName: scrubProviderText(p.exchangeUnitName || ''),
+    unitsPerDollar: Number(p.unitsPerDollar || 1),
+    requiredFields: Array.isArray(p.requiredFields)
+      ? p.requiredFields.map((f) => ({
+          name: f?.name || '',
+          label: scrubProviderText(f?.label || f?.name || ''),
+          type: f?.type || 'text',
+          placeholder: scrubProviderText(f?.placeholder || ''),
+          required: f?.required !== false,
+        }))
+      : [],
+  };
+};
+
+const sanitizePackageForPartner = (pkg, parentProductId = '', hasSharedProductIds = false) => {
+  if (!pkg || typeof pkg !== 'object') return pkg;
+  const ownProdId = pkg.productId ? String(pkg.productId) : '';
+
+  return {
+    id: hasSharedProductIds ? String(pkg.id || ownProdId || '') : (ownProdId || String(parentProductId || '')),
+    productId: ownProdId || String(parentProductId || ''),
+    name: scrubProviderText(pkg.name || '', { emptyOnMatch: true }) || scrubProviderText(pkg.name || ''),
+    description: scrubProviderText(pkg.description || '', { emptyOnMatch: true }),
+    price: Number(pkg.price ?? 0),
+    priceBeforeDiscount:
+      pkg.priceBeforeDiscount !== null && pkg.priceBeforeDiscount !== undefined
+        ? Number(pkg.priceBeforeDiscount)
+        : null,
+    discountPercent: Number(pkg.discountPercent || 0),
+    currency: pkg.currency || '$',
+    params: Array.isArray(pkg.params) ? pkg.params.map((prm) => scrubProviderText(prm)) : [],
+    categoryName: scrubProviderText(pkg.categoryName || '', { emptyOnMatch: true }),
+    available: pkg.available !== false,
+    minCount: pkg.minCount ?? 1,
+    maxCount: pkg.maxCount ?? null,
+    qtyValues: Array.isArray(pkg.qtyValues) ? pkg.qtyValues : null,
+  };
+};
+
+const sanitizeSubCategoryForPartner = (sc, req, includeProducts = false) => {
+  if (!sc || typeof sc !== 'object') return sc;
+  const base = {
+    id: String(sc.id || sc._id || ''),
+    name: scrubProviderText(sc.name || '', { emptyOnMatch: true }) || sc.name || '',
+    mainCategory: sc.mainCategory || '',
+    parentId: sc.parentId ? String(sc.parentId) : null,
+    imageUrl: maskProviderImageUrl(sc.imageUrl || '', req),
+    productCount: Number(sc.productCount ?? sc.totalProductCount ?? 0),
+    directCount: Number(sc.directCount || 0),
+    totalProductCount: Number(sc.totalProductCount || 0),
+    childCount: Number(sc.childCount || 0),
+    isEmpty: Boolean(sc.isEmpty),
+    startingPrice: Number(sc.startingPrice || 0),
+    currency: sc.currency || '$',
+  };
+
+  if (includeProducts) {
+    base.products = Array.isArray(sc.products)
+      ? sc.products.map((p) => sanitizeProductForPartner(p, req))
+      : [];
+  }
+
+  return base;
+};
+
+const sanitizeCategoryForPartner = (cat, req) => {
+  if (!cat || typeof cat !== 'object') return cat;
+  return {
+    id: String(cat.id || cat._id || ''),
+    key: cat.key || '',
+    title: scrubProviderText(cat.title || ''),
+    subtitle: scrubProviderText(cat.subtitle || ''),
+    icon: cat.icon || '',
+    color: cat.color || '',
+    imageUrl: maskProviderImageUrl(cat.imageUrl || '', req),
+    sortOrder: Number(cat.sortOrder || 0),
+    productCount: Number(cat.productCount || 0),
+  };
+};
+
+const sanitizeOrderForPartner = (o, req) => {
+  if (!o || typeof o !== 'object') return o;
+  const rawImages = Array.isArray(o.responseImages) ? o.responseImages : [];
+
+  return {
+    id: String(o.id || o._id || ''),
+    orderId: o.orderId || '',
+    productId: o.productId?._id ? String(o.productId._id) : o.productId ? String(o.productId) : null,
+    productName: scrubProviderText(o.productName || ''),
+    category: scrubProviderText(o.category || '', { emptyOnMatch: true }),
+    status: o.status || 'processing',
     refunded: Boolean(o.refunded),
     quantity: Number(o.quantity) || 1,
     price: Number(o.userPrice ?? o.price ?? 0),
+    unitPrice: o.unitPrice !== undefined ? Number(o.unitPrice) : undefined,
     currency: o.currency || '$',
     targetId: o.targetId || '',
     extraFields: o.extraFields || {},
-    providerOrderId: o.providerOrderId || '',
-    deliveryDetails: o.deliveryDetails || '',
-    failureReason: o.failureReason || '',
+    deliveryDetails: scrubProviderText(o.deliveryDetails || ''),
+    responseImages: rawImages.map((img) => maskProviderImageUrl(img, req)).filter(Boolean),
+    failureReason: scrubProviderText(o.failureReason || ''),
     executionDurationText: o.executionDurationText || '',
     completedAt: o.completedAt || null,
     createdAt: o.createdAt || null,
@@ -92,7 +249,11 @@ const sanitizeOrderForPartner = (o) => {
 // =====================================================================
 
 export const getMyApiStatus = asyncHandler(async (req, res) => {
-  const user = await User.findById(req.user._id).lean();
+  const user = await User.findById(req.user._id)
+    .select(
+      'apiAccessStatus apiKey apiRequestNote apiRejectionReason apiRequestedAt apiApprovedAt apiLastUsedAt apiRequestsCount currency customProfitPercentage'
+    )
+    .lean();
   if (!user) {
     throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
   }
@@ -173,9 +334,11 @@ export const regenerateMyApiKey = asyncHandler(async (req, res) => {
     throw new ApiError('صلاحية الـ API غير مفعّلة لديك حالياً', HTTP_STATUS.FORBIDDEN);
   }
 
+  const oldKey = user.apiKey;
   const newKey = await generateUniqueApiKey();
   user.apiKey = newKey;
   await user.save();
+  invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
 
   return ApiResponse.success(
     res,
@@ -204,7 +367,7 @@ export const getAdminApiRequests = asyncHandler(async (req, res) => {
   }
 
   if (search && String(search).trim()) {
-    const s = String(search).trim();
+    const s = String(search).trim().slice(0, 80);
     filter.$or = [
       { name: { $regex: s, $options: 'i' } },
       { email: { $regex: s, $options: 'i' } },
@@ -280,6 +443,7 @@ export const approveApiRequest = asyncHandler(async (req, res) => {
     throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
   }
 
+  const oldKey = user.apiKey;
   const regenerate = req.body?.regenerate === true;
   if (!user.apiKey || regenerate) {
     user.apiKey = await generateUniqueApiKey();
@@ -288,6 +452,7 @@ export const approveApiRequest = asyncHandler(async (req, res) => {
   user.apiApprovedAt = new Date();
   user.apiRejectionReason = '';
   await user.save();
+  invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
 
   sendDirectUserNotification(user._id, {
     title: 'تمت الموافقة على طلب الـ API ✅',
@@ -316,11 +481,13 @@ export const rejectApiRequest = asyncHandler(async (req, res) => {
     throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
   }
 
+  const oldKey = user.apiKey;
   const reason = req.body?.reason ? String(req.body.reason).trim() : '';
   user.apiAccessStatus = 'rejected';
   user.apiKey = null;
   user.apiRejectionReason = reason;
   await user.save();
+  invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
 
   sendDirectUserNotification(user._id, {
     title: 'تحديث طلب الـ API',
@@ -350,11 +517,13 @@ export const revokeApiRequest = asyncHandler(async (req, res) => {
     throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
   }
 
+  const oldKey = user.apiKey;
   const reason = req.body?.reason ? String(req.body.reason).trim() : 'تم إيقاف الصلاحية من قبل الإدارة';
   user.apiAccessStatus = 'revoked';
   user.apiKey = null;
   user.apiRejectionReason = reason;
   await user.save();
+  invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
 
   sendDirectUserNotification(user._id, {
     title: 'إيقاف خدمة الـ API ⚠️',
@@ -382,12 +551,14 @@ export const adminRegenerateApiKey = asyncHandler(async (req, res) => {
     throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
   }
 
+  const oldKey = user.apiKey;
   const newKey = await generateUniqueApiKey();
   user.apiKey = newKey;
   user.apiAccessStatus = 'approved';
   user.apiApprovedAt = user.apiApprovedAt || new Date();
   user.apiRejectionReason = '';
   await user.save();
+  invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
 
   sendDirectUserNotification(user._id, {
     title: 'تحديث مفتاح الـ API 🔑',
@@ -411,11 +582,74 @@ export const adminRegenerateApiKey = asyncHandler(async (req, res) => {
 // =====================================================================
 // 3. External Partner / Developer APIs (API-Key Authenticated)
 //    All prices, currencies, custom profit percentages, and orders
-//    strictly run as THIS authenticated user!
+//    strictly run as THIS authenticated user, with ZERO upstream provider
+//    disclosure and strict per-user caching + rate-limiting.
 // =====================================================================
 
+export const streamPartnerMedia = asyncHandler(async (req, res) => {
+  let targetUrl;
+  try {
+    targetUrl = decryptMediaToken(req.params.token);
+  } catch (_) {
+    throw new ApiError('Media not found', HTTP_STATUS.NOT_FOUND);
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(targetUrl);
+  } catch (_) {
+    throw new ApiError('Invalid media URL', HTTP_STATUS.BAD_REQUEST);
+  }
+
+  if (!['http:', 'https:'].includes(parsed.protocol)) {
+    throw new ApiError('Forbidden media protocol', HTTP_STATUS.FORBIDDEN);
+  }
+
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 12000);
+  try {
+    const upstream = await fetch(parsed.toString(), {
+      signal: controller.signal,
+      headers: {
+        Accept: 'image/*,*/*;q=0.8',
+      },
+    });
+    clearTimeout(timeout);
+
+    if (!upstream.ok) {
+      throw new ApiError('Media unavailable', HTTP_STATUS.NOT_FOUND);
+    }
+
+    const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.startsWith('image/')) {
+      throw new ApiError('Unsupported media type', HTTP_STATUS.UNPROCESSABLE_ENTITY);
+    }
+
+    const arrayBuf = await upstream.arrayBuffer();
+    if (arrayBuf.byteLength > 5 * 1024 * 1024) {
+      throw new ApiError('Media exceeds size limit', HTTP_STATUS.PAYLOAD_TOO_LARGE);
+    }
+
+    res.setHeader('Content-Type', contentType);
+    res.setHeader('Cache-Control', 'public, max-age=3600');
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    return res.status(200).send(Buffer.from(arrayBuf));
+  } catch (err) {
+    clearTimeout(timeout);
+    if (err instanceof ApiError) throw err;
+    throw new ApiError('Media fetch failed', HTTP_STATUS.BAD_GATEWAY);
+  }
+});
+
 export const getPartnerProfile = asyncHandler(async (req, res) => {
-  const u = req.user;
+  const u = await User.findById(req.user._id)
+    .select('userCode name email currency balance coins')
+    .lean();
+
+  if (!u) {
+    throw new ApiError('المستخدم غير موجود', HTTP_STATUS.NOT_FOUND);
+  }
+
   return ApiResponse.success(
     res,
     {
@@ -433,9 +667,17 @@ export const getPartnerProfile = asyncHandler(async (req, res) => {
 export const getPartnerCategories = asyncHandler(async (req, res) => {
   const userCurrency = req.user.currency || 'USD';
   const userCustomProfit = extractUserCustomProfit(req.user);
+  const includeSubCategories = req.query.includeSubCategories === 'true';
+  const includeProducts = req.query.includeProducts === 'true';
+
+  const cacheKey = `partner_cats_${userCurrency}_${userCustomProfit ?? 'std'}_sub${includeSubCategories}_prod${includeProducts}`;
+  const cached = serverCache.get(cacheKey);
+  if (cached) {
+    return ApiResponse.success(res, { categories: cached }, 'Categories fetched successfully');
+  }
+
   const categories = await productsService.getAllCategories(userCurrency, false);
 
-  const includeSubCategories = req.query.includeSubCategories !== 'false';
   if (includeSubCategories && Array.isArray(categories) && categories.length > 0) {
     const subResults = await Promise.all(
       categories.map((cat) =>
@@ -445,55 +687,94 @@ export const getPartnerCategories = asyncHandler(async (req, res) => {
       )
     );
     const enriched = categories.map((cat, idx) => ({
-      ...cat,
-      subCategories: (subResults[idx] || []).map((sc) => ({
-        ...sc,
-        products: Array.isArray(sc.products)
-          ? sc.products.map(sanitizeProductForPartner)
-          : [],
-      })),
+      ...sanitizeCategoryForPartner(cat, req),
+      subCategories: (subResults[idx] || []).map((sc) =>
+        sanitizeSubCategoryForPartner(sc, req, includeProducts)
+      ),
     }));
+    serverCache.set(cacheKey, enriched, 90);
     return ApiResponse.success(res, { categories: enriched }, 'Categories fetched successfully');
   }
 
-  return ApiResponse.success(res, { categories }, 'Categories fetched successfully');
+  const sanitizedCats = (categories || []).map((cat) => sanitizeCategoryForPartner(cat, req));
+  serverCache.set(cacheKey, sanitizedCats, 90);
+  return ApiResponse.success(res, { categories: sanitizedCats }, 'Categories fetched successfully');
 });
 
 export const getPartnerSubCategories = asyncHandler(async (req, res) => {
   const userCurrency = req.user.currency || 'USD';
   const userCustomProfit = extractUserCustomProfit(req.user);
+  const mainCategory = req.query.mainCategory || '';
+  const parentId = req.query.parentId || 'root';
+  const includeProducts = req.query.includeProducts !== 'false';
+
+  const cacheKey = `partner_subcats_${mainCategory}_${parentId}_${userCurrency}_${userCustomProfit ?? 'std'}_prod${includeProducts}`;
+  const cached = serverCache.get(cacheKey);
+  if (cached) {
+    return ApiResponse.success(res, { subCategories: cached }, 'Subcategories fetched successfully');
+  }
+
   const subs = await productsService.getSubCategories(
-    req.query.mainCategory,
+    mainCategory || undefined,
     userCurrency,
-    req.query.parentId,
+    parentId,
     false,
     userCustomProfit
   );
-  const sanitized = (subs || []).map((sc) => ({
-    ...sc,
-    products: Array.isArray(sc.products)
-      ? sc.products.map(sanitizeProductForPartner)
-      : [],
-  }));
+  const sanitized = (subs || []).map((sc) =>
+    sanitizeSubCategoryForPartner(sc, req, includeProducts)
+  );
+  serverCache.set(cacheKey, sanitized, 90);
   return ApiResponse.success(res, { subCategories: sanitized }, 'Subcategories fetched successfully');
 });
 
 export const getPartnerProducts = asyncHandler(async (req, res) => {
   const userCurrency = req.user.currency || 'USD';
   const userCustomProfit = extractUserCustomProfit(req.user);
-  const result = await productsService.getUserProducts(req.query, userCurrency, userCustomProfit);
 
-  const sanitizedProducts = (result.products || []).map(sanitizeProductForPartner);
-  return ApiResponse.success(
-    res,
-    {
-      currency: userCurrency,
-      total: sanitizedProducts.length,
-      categories: result.categories || [],
-      products: sanitizedProducts,
-    },
-    'Products fetched successfully'
+  const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+  const limit = Math.max(1, Math.min(parseInt(req.query.limit, 10) || 100, 200));
+  const safeSearch = req.query.search ? String(req.query.search).trim().slice(0, 80) : '';
+
+  const cacheKey = `partner_prods_${userCurrency}_${userCustomProfit ?? 'std'}_mc${req.query.mainCategory || ''}_sc${req.query.subCategoryId || ''}_c${req.query.category || ''}_q${safeSearch.toLowerCase()}_p${page}_l${limit}`;
+  const cached = serverCache.get(cacheKey);
+  if (cached) {
+    return ApiResponse.success(res, cached, 'Products fetched successfully');
+  }
+
+  const serviceQuery = {
+    mainCategory: req.query.mainCategory,
+    subCategoryId: req.query.subCategoryId,
+    category: req.query.category,
+    search: safeSearch || undefined,
+    limit: 500, // bounded slice before pagination
+  };
+
+  const result = await productsService.getUserProducts(serviceQuery, userCurrency, userCustomProfit);
+  const allProducts = Array.isArray(result.products) ? result.products : [];
+  const total = allProducts.length;
+  const totalPages = Math.max(1, Math.ceil(total / limit));
+  const startIdx = (page - 1) * limit;
+  const slice = allProducts.slice(startIdx, startIdx + limit);
+
+  const sanitizedProducts = slice.map((p) => sanitizeProductForPartner(p, req));
+  const sanitizedCategories = Array.from(
+    new Set(sanitizedProducts.map((p) => p.category).filter(Boolean))
   );
+
+  const payload = {
+    currency: userCurrency,
+    page,
+    limit,
+    total,
+    totalPages,
+    hasMore: startIdx + slice.length < total,
+    categories: sanitizedCategories,
+    products: sanitizedProducts,
+  };
+
+  serverCache.set(cacheKey, payload, safeSearch ? 20 : 90);
+  return ApiResponse.success(res, payload, 'Products fetched successfully');
 });
 
 export const getPartnerProductById = asyncHandler(async (req, res) => {
@@ -502,59 +783,60 @@ export const getPartnerProductById = asyncHandler(async (req, res) => {
     throw new ApiError('معرّف المنتج مطلوب', HTTP_STATUS.BAD_REQUEST);
   }
 
+  // Strictly lookup by internal Mongo ID so external provider IDs cannot be probed
+  if (!mongoose.isValidObjectId(rawId)) {
+    throw new ApiError('المنتج غير موجود', HTTP_STATUS.NOT_FOUND);
+  }
+
   const userCurrency = req.user.currency || 'USD';
   const userCustomProfit = extractUserCustomProfit(req.user);
 
-  let targetMongoId = rawId;
-  if (!mongoose.isValidObjectId(rawId)) {
-    const currFilter = productsService.buildCurrencyProductFilter(userCurrency);
-    const matched = await Product.findOne({
-      $and: [
-        currFilter,
-        { externalId: rawId },
-        { isVisible: { $ne: false } },
-      ],
-    })
-      .select('_id')
-      .lean();
-    if (!matched) {
-      throw new ApiError('المنتج غير موجود', HTTP_STATUS.NOT_FOUND);
-    }
-    targetMongoId = String(matched._id);
+  const cacheKey = `partner_prod_detail_${rawId}_${userCurrency}_${userCustomProfit ?? 'std'}`;
+  const cached = serverCache.get(cacheKey);
+  if (cached) {
+    return ApiResponse.success(res, cached, 'Product details fetched successfully');
   }
 
-  const details = await productsService.getProductDetails(
-    targetMongoId,
-    userCurrency,
-    userCustomProfit
-  );
+  let details;
+  try {
+    details = await productsService.getProductDetails(rawId, userCurrency, userCustomProfit);
+  } catch (err) {
+    if (err instanceof ApiError) {
+      throw new ApiError(scrubProviderText(err.message), err.statusCode);
+    }
+    throw err;
+  }
 
-  if (details?.product?.isVisible === false) {
+  if (!details?.product || details.product.isVisible === false) {
     throw new ApiError('المنتج غير متاح حالياً', HTTP_STATUS.NOT_FOUND);
   }
 
-  const sanitizedProduct = sanitizeProductForPartner(details.product);
-  const sanitizedPackages = Array.isArray(details.packages)
-    ? details.packages.map(sanitizePackageForPartner)
-    : [];
+  const sanitizedProduct = sanitizeProductForPartner(details.product, req);
+  const rawPackages = Array.isArray(details.packages) ? details.packages : [];
+  const pkgProdIds = rawPackages.map((p) => String(p?.productId || ''));
+  const hasSharedProductIds =
+    rawPackages.length > 1 && new Set(pkgProdIds.filter(Boolean)).size < rawPackages.length;
 
-  return ApiResponse.success(
-    res,
-    {
-      product: sanitizedProduct,
-      packages: sanitizedPackages,
-      exchangeRate: details.exchangeRate || null,
-      currency: userCurrency,
-    },
-    'Product details fetched successfully'
+  const sanitizedPackages = rawPackages.map((pkg) =>
+    sanitizePackageForPartner(pkg, sanitizedProduct.id, hasSharedProductIds)
   );
+
+  const payload = {
+    product: sanitizedProduct,
+    packages: sanitizedPackages,
+    exchangeRate: details.exchangeRate || null,
+    currency: userCurrency,
+  };
+
+  serverCache.set(cacheKey, payload, 60);
+  return ApiResponse.success(res, payload, 'Product details fetched successfully');
 });
 
 export const createPartnerOrder = asyncHandler(async (req, res) => {
   const body = req.body || {};
   const productId = body.productId || body.product_id || body.id;
-  if (!productId) {
-    throw new ApiError('productId مطلوب لتنفيذ الطلب', HTTP_STATUS.BAD_REQUEST);
+  if (!productId || !mongoose.isValidObjectId(String(productId).trim())) {
+    throw new ApiError('productId صالح مطلوب لتنفيذ الطلب', HTTP_STATUS.BAD_REQUEST);
   }
 
   const targetId =
@@ -580,22 +862,30 @@ export const createPartnerOrder = asyncHandler(async (req, res) => {
     if (firstVal !== undefined) resolvedTargetId = String(firstVal).trim();
   }
 
-  const result = await ordersService.executePurchase({
-    userId: req.user._id,
-    productId: String(productId).trim(),
-    packageId: body.packageId || body.package_id || undefined,
-    targetId: resolvedTargetId,
-    extraFields,
-    quantity: Number(rawQty) > 0 ? Number(rawQty) : 1,
-    isApiOrder: true,
-  });
+  let result;
+  try {
+    result = await ordersService.executePurchase({
+      userId: req.user._id,
+      productId: String(productId).trim(),
+      packageId: body.packageId || body.package_id || undefined,
+      targetId: resolvedTargetId,
+      extraFields,
+      quantity: Number(rawQty) > 0 ? Number(rawQty) : 1,
+      isApiOrder: true,
+    });
+  } catch (err) {
+    if (err instanceof ApiError) {
+      throw new ApiError(scrubProviderText(err.message), err.statusCode);
+    }
+    throw new ApiError('حدث خطأ أثناء تنفيذ الطلب، يرجى المحاولة لاحقاً', HTTP_STATUS.BAD_REQUEST);
+  }
 
   const freshUser = await User.findById(req.user._id).select('balance currency coins').lean();
 
   return ApiResponse.success(
     res,
     {
-      order: sanitizeOrderForPartner(result.order),
+      order: sanitizeOrderForPartner(result.order, req),
       balanceAfter: freshUser ? Number(freshUser.balance || 0) : Number(result.user?.balance || 0),
       currency: freshUser?.currency || req.user.currency || 'USD',
     },
@@ -622,26 +912,32 @@ export const getPartnerOrdersStatus = asyncHandler(async (req, res) => {
     rawIds = [];
   }
 
-  if (rawIds.length === 0) {
+  const uniqueIds = Array.from(new Set(rawIds));
+
+  if (uniqueIds.length === 0) {
     throw new ApiError('يرجى إرسال مصفوفة orderIds تحتوي على رقم طلب واحد على الأقل', HTTP_STATUS.BAD_REQUEST);
   }
 
-  if (rawIds.length > 100) {
-    throw new ApiError('الحد الأقصى للفحص في الطلب الواحد هو 100 طلب', HTTP_STATUS.BAD_REQUEST);
+  if (uniqueIds.length > 50) {
+    throw new ApiError('الحد الأقصى للفحص في الطلب الواحد هو 50 طلباً', HTTP_STATUS.BAD_REQUEST);
   }
 
-  const objectIds = rawIds
+  const objectIds = uniqueIds
     .filter((id) => mongoose.isValidObjectId(id))
     .map((id) => new mongoose.Types.ObjectId(id));
 
   const orders = await Order.find({
     userId: req.user._id,
     $or: [
-      { orderId: { $in: rawIds } },
+      { orderId: { $in: uniqueIds } },
       ...(objectIds.length > 0 ? [{ _id: { $in: objectIds } }] : []),
     ],
   })
+    .select(
+      '_id orderId productId productName category status refunded quantity userPrice price currency targetId extraFields failureReason executionDurationText executionDurationSeconds completedAt createdAt providerResponse'
+    )
     .sort({ createdAt: -1 })
+    .limit(50)
     .lean();
 
   const foundKeys = new Set();
@@ -649,10 +945,10 @@ export const getPartnerOrdersStatus = asyncHandler(async (req, res) => {
     if (o.orderId) foundKeys.add(String(o.orderId));
     if (o._id) foundKeys.add(String(o._id));
     const enriched = ordersService.enrichOrderWithInvoiceMeta(o);
-    return sanitizeOrderForPartner(enriched);
+    return sanitizeOrderForPartner(enriched, req);
   });
 
-  const notFoundIds = rawIds.filter((id) => !foundKeys.has(id));
+  const notFoundIds = uniqueIds.filter((id) => !foundKeys.has(id));
 
   return ApiResponse.success(
     res,

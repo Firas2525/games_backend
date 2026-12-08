@@ -2480,34 +2480,42 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   // 2. If provider is Brand One Card / Syria Card
   if (product.source === 'syria_card' || product.source === 'brand1card') {
     try {
-      const controller = new AbortController();
-      const timeout = setTimeout(() => controller.abort(), 20000);
+      const liveCacheKey = `brand1_live_${product.source}_${product.externalId}`;
+      let items = serverCache.get(liveCacheKey);
 
-      const token =
-        process.env.BRAND1CARD_API_TOKEN ||
-        '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
+      if (!items) {
+        const controller = new AbortController();
+        const timeout = setTimeout(() => controller.abort(), 20000);
 
-      const baseUrl = product.source === 'brand1card'
-        ? (process.env.BRAND1CARD_API_URL || 'https://api.brand-one-card.com/client/api/products')
-        : 'https://api.brand1-card.com/client/api/products';
+        const token =
+          process.env.BRAND1CARD_API_TOKEN ||
+          '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
 
-      const res = await fetch(
-        `${baseUrl}?products_id=${product.externalId}`,
-        {
-          headers: {
-            'api-token': token,
-            'User-Agent': BROWSER_USER_AGENT,
-            Accept: 'application/json',
-          },
-          signal: controller.signal,
+        const baseUrl = product.source === 'brand1card'
+          ? (process.env.BRAND1CARD_API_URL || 'https://api.brand-one-card.com/client/api/products')
+          : 'https://api.brand1-card.com/client/api/products';
+
+        const res = await fetch(
+          `${baseUrl}?products_id=${product.externalId}`,
+          {
+            headers: {
+              'api-token': token,
+              'User-Agent': BROWSER_USER_AGENT,
+              Accept: 'application/json',
+            },
+            signal: controller.signal,
+          }
+        );
+        clearTimeout(timeout);
+
+        if (res.ok) {
+          const json = await res.json();
+          items = Array.isArray(json) ? json : json?.data ? json.data : [json];
+          serverCache.set(liveCacheKey, items, 120);
         }
-      );
-      clearTimeout(timeout);
+      }
 
-      if (res.ok) {
-        const json = await res.json();
-        const items = Array.isArray(json) ? json : json?.data ? json.data : [json];
-
+      if (items) {
         const brandProviderFields = items.map((pkg) => ({
           id: pkg?.id,
           name: pkg?.name,
@@ -2520,7 +2528,6 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         console.log('================ [PRODUCT DETAILS - BRAND1CARD LIVE API] ================');
         console.log('Product:', { id: product._id.toString(), externalId: product.externalId, name: product.name, source: product.source });
         console.log('Required Fields (Provider Live API):', JSON.stringify(brandProviderFields, null, 2));
-        console.log('Full Live Provider API Response:', JSON.stringify(json, null, 2));
         console.log('=========================================================================');
 
         const packages = items.map((pkg) => {
@@ -2599,7 +2606,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
             category: resolvedProductCategory,
           },
           source: product.source || 'brand1card',
-          providerLiveData: json,
+          providerLiveData: items,
           providerRawPayload: product.rawPayload || null,
           packages,
         };
