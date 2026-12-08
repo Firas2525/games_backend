@@ -214,6 +214,31 @@ const salaryWithdrawalRequestSchema = new mongoose.Schema(
       ref: 'Transaction',
       default: null,
     },
+    payoutDestination: {
+      type: String,
+      enum: ['wallet', 'external'],
+      default: 'wallet',
+      index: true,
+    },
+    externalMethodId: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: 'SalaryExternalPayoutMethod',
+      default: null,
+    },
+    externalMethodName: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    externalMethodImage: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    externalFieldsData: {
+      type: mongoose.Schema.Types.Mixed,
+      default: {},
+    },
     fieldsData: {
       type: mongoose.Schema.Types.Mixed,
       default: {},
@@ -235,7 +260,49 @@ const salaryWithdrawalRequestSchema = new mongoose.Schema(
   }
 );
 
+const salaryExternalPayoutMethodSchema = new mongoose.Schema(
+  {
+    name: {
+      type: String,
+      required: [true, 'اسم طريقة السحب الخارجي مطلوب'],
+      trim: true,
+    },
+    description: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    imageUrl: {
+      type: String,
+      default: '',
+      trim: true,
+    },
+    requiredFields: [
+      {
+        type: String,
+        trim: true,
+      },
+    ],
+    isActive: {
+      type: Boolean,
+      default: true,
+      index: true,
+    },
+    sortOrder: {
+      type: Number,
+      default: 0,
+    },
+  },
+  {
+    timestamps: true,
+  }
+);
+
 export const SalaryService = mongoose.model('SalaryService', salaryServiceSchema);
+export const SalaryExternalPayoutMethod = mongoose.model(
+  'SalaryExternalPayoutMethod',
+  salaryExternalPayoutMethodSchema
+);
 export const SalaryWithdrawalRequest = mongoose.model(
   'SalaryWithdrawalRequest',
   salaryWithdrawalRequestSchema

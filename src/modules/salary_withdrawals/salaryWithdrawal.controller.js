@@ -1,5 +1,9 @@
 import crypto from 'crypto';
-import { SalaryService, SalaryWithdrawalRequest } from './salaryWithdrawal.model.js';
+import {
+  SalaryService,
+  SalaryExternalPayoutMethod,
+  SalaryWithdrawalRequest,
+} from './salaryWithdrawal.model.js';
 import { User } from '../users/users.model.js';
 import { Transaction } from '../users/transactions.model.js';
 import { getSettings, getEffectiveExchangeRates } from '../settings/settings.service.js';
@@ -24,13 +28,32 @@ export const getActiveSalaryServices = async (req, res) => {
   }
 };
 
+export const getActiveExternalPayoutMethods = async (req, res) => {
+  try {
+    const methods = await SalaryExternalPayoutMethod.find({ isActive: true }).sort({
+      sortOrder: 1,
+      createdAt: -1,
+    });
+    return ApiResponse.success(res, methods, 'Active external payout methods retrieved');
+  } catch (error) {
+    return ApiResponse.error(res, error.message);
+  }
+};
+
 /**
  * Submit a salary withdrawal request
  */
 export const submitSalaryWithdrawal = async (req, res) => {
   try {
     const userId = req.user?._id;
-    const { serviceId, quantity, fieldsData } = req.body;
+    const {
+      serviceId,
+      quantity,
+      fieldsData,
+      payoutDestination,
+      externalMethodId,
+      externalFieldsData,
+    } = req.body;
 
     if (!serviceId) {
       return ApiResponse.error(res, 'يجب تحديد الخدمة أو اللعبة', HTTP_STATUS.BAD_REQUEST);
@@ -77,6 +100,52 @@ export const submitSalaryWithdrawal = async (req, res) => {
             `الحقل مطلوب: ${fieldName}`,
             HTTP_STATUS.BAD_REQUEST
           );
+        }
+      }
+    }
+
+    // Validate payout destination ('wallet' or 'external')
+    const resolvedDestination = payoutDestination === 'external' ? 'external' : 'wallet';
+    let extMethod = null;
+    const cleanedExternalFields = {};
+
+    if (resolvedDestination === 'external') {
+      if (!externalMethodId) {
+        return ApiResponse.error(
+          res,
+          'يرجى اختيار وسيلة السحب خارج التطبيق',
+          HTTP_STATUS.BAD_REQUEST
+        );
+      }
+
+      extMethod = await SalaryExternalPayoutMethod.findById(externalMethodId);
+      if (!extMethod || !extMethod.isActive) {
+        return ApiResponse.error(
+          res,
+          'وسيلة السحب الخارجي المختارة غير متوفرة أو معطلة حالياً',
+          HTTP_STATUS.NOT_FOUND
+        );
+      }
+
+      const rawExtData =
+        externalFieldsData && typeof externalFieldsData === 'object' ? externalFieldsData : {};
+      if (Array.isArray(extMethod.requiredFields) && extMethod.requiredFields.length > 0) {
+        for (const extFieldName of extMethod.requiredFields) {
+          const val = rawExtData[extFieldName];
+          if (!val || String(val).trim() === '') {
+            return ApiResponse.error(
+              res,
+              `يرجى إدخال الحقل المطلوب للسحب الخارجي: ${extFieldName}`,
+              HTTP_STATUS.BAD_REQUEST
+            );
+          }
+          cleanedExternalFields[extFieldName] = String(val).trim();
+        }
+      } else {
+        for (const [k, v] of Object.entries(rawExtData)) {
+          if (v !== null && v !== undefined && String(v).trim() !== '') {
+            cleanedExternalFields[k] = String(v).trim();
+          }
         }
       }
     }
@@ -134,16 +203,25 @@ export const submitSalaryWithdrawal = async (req, res) => {
       calculatedDollars: netDollars,
       creditedAmount,
       creditedCurrency,
+      payoutDestination: resolvedDestination,
+      externalMethodId: extMethod ? extMethod._id : null,
+      externalMethodName: extMethod ? extMethod.name : '',
+      externalMethodImage: extMethod ? extMethod.imageUrl || '' : '',
+      externalFieldsData: cleanedExternalFields,
       fieldsData: submittedFields,
       status: 'pending',
     });
 
+    const isExternalReq = resolvedDestination === 'external';
     sendAdminNotification({
-      title: 'طلب سحب راتب جديد 💵',
-      body: `طلب سحب ${service.name} من ${req.user?.name || 'مستخدم'} بقيمة ${netDollars}$`,
+      title: isExternalReq ? 'طلب سحب راتب (خارج التطبيق) 💵' : 'طلب سحب راتب جديد 💵',
+      body: isExternalReq
+        ? `طلب سحب ${service.name} (${extMethod?.name || 'سحب خارجي'}) من ${req.user?.name || 'مستخدم'} بقيمة ${netDollars}$`
+        : `طلب سحب ${service.name} من ${req.user?.name || 'مستخدم'} بقيمة ${netDollars}$`,
       data: {
         requestId: String(requestId),
         type: 'salary_withdrawal',
+        payoutDestination: resolvedDestination,
         serviceName: String(service.name),
         amount: String(netDollars),
       },
@@ -221,11 +299,11 @@ export const createSalaryService = async (req, res) => {
 
     const cleanedAdminFields = Array.isArray(adminFields)
       ? adminFields
-          .map((f) => ({
-            label: f && f.label ? String(f.label).trim() : '',
-            value: f && f.value ? String(f.value).trim() : '',
-          }))
-          .filter((f) => f.value || f.label)
+        .map((f) => ({
+          label: f && f.label ? String(f.label).trim() : '',
+          value: f && f.value ? String(f.value).trim() : '',
+        }))
+        .filter((f) => f.value || f.label)
       : [];
 
     const finalReceiverId = cleanedAdminFields.length > 0 && cleanedAdminFields[0].value
@@ -399,8 +477,41 @@ export const updateSalaryWithdrawalStatus = async (req, res) => {
       return ApiResponse.error(res, 'الطلب غير موجود', HTTP_STATUS.NOT_FOUND);
     }
 
-    // Handle Approval: Credit user wallet with calculated dollars
+    // Handle Approval:
+    // - If payoutDestination === 'external': approve WITHOUT adding balance to app wallet!
+    // - If payoutDestination === 'wallet': credit user wallet with calculated dollars.
     if (status === 'approved') {
+      if (request.payoutDestination === 'external') {
+        request.status = 'approved';
+        request.isCredited = false;
+        if (adminNotes !== undefined) {
+          request.adminNotes = adminNotes ? String(adminNotes).trim() : '';
+        }
+        await request.save();
+
+        sendDirectUserNotification(request.userId, {
+          title: 'تمت الموافقة وتنفيذ السحب الخارجي ✅💵',
+          body: `تم قبول طلب سحب (${request.serviceName}) وتحويل المبلغ عبر (${request.externalMethodName || 'السحب خارج التطبيق'}) بنجاح!`,
+          data: {
+            type: 'salary_withdrawal_approved',
+            payoutDestination: 'external',
+            requestId: String(request.requestId || request._id),
+            click_action: 'FLUTTER_NOTIFICATION_CLICK',
+          },
+        }).catch((err) => console.error('[Salary Approved External Push Error]:', err.message));
+
+        return ApiResponse.success(
+          res,
+          {
+            request,
+            payoutDestination: 'external',
+            creditedAmount: 0,
+            effectiveCurrency: request.creditedCurrency || 'USD',
+          },
+          `تم قبول الطلب وتأكيد السحب الخارجي عبر (${request.externalMethodName || 'خارج التطبيق'}) بنجاح (دون إضافة للرصيد)`
+        );
+      }
+
       if (request.isCredited) {
         return ApiResponse.success(
           res,
@@ -533,6 +644,100 @@ export const updateSalaryWithdrawalStatus = async (req, res) => {
       request,
       `تم تغيير حالة الطلب إلى "${statusAr}" بنجاح`
     );
+  } catch (error) {
+    return ApiResponse.error(res, error.message);
+  }
+};
+
+// ==================== EXTERNAL PAYOUT METHODS ADMIN CRUD ====================
+
+export const getAllExternalPayoutMethodsAdmin = async (req, res) => {
+  try {
+    const methods = await SalaryExternalPayoutMethod.find().sort({
+      sortOrder: 1,
+      createdAt: -1,
+    });
+    return ApiResponse.success(res, methods, 'All external payout methods retrieved for admin');
+  } catch (error) {
+    return ApiResponse.error(res, error.message);
+  }
+};
+
+export const createExternalPayoutMethod = async (req, res) => {
+  try {
+    const { name, description, imageUrl, requiredFields, isActive, sortOrder } = req.body;
+
+    if (!name || !String(name).trim()) {
+      return ApiResponse.error(
+        res,
+        'اسم طريقة السحب الخارجي مطلوب',
+        HTTP_STATUS.BAD_REQUEST
+      );
+    }
+
+    const cleanedFields = Array.isArray(requiredFields)
+      ? requiredFields.map((f) => String(f).trim()).filter(Boolean)
+      : [];
+
+    const newMethod = await SalaryExternalPayoutMethod.create({
+      name: String(name).trim(),
+      description: description ? String(description).trim() : '',
+      imageUrl: imageUrl ? String(imageUrl).trim() : '',
+      requiredFields: cleanedFields,
+      isActive: isActive !== undefined ? Boolean(isActive) : true,
+      sortOrder: sortOrder !== undefined ? Number(sortOrder) || 0 : 0,
+    });
+
+    return ApiResponse.created(res, newMethod, 'تم إنشاء طريقة السحب الخارجي بنجاح');
+  } catch (error) {
+    return ApiResponse.error(res, error.message);
+  }
+};
+
+export const updateExternalPayoutMethod = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, description, imageUrl, requiredFields, isActive, sortOrder } = req.body;
+
+    const method = await SalaryExternalPayoutMethod.findById(id);
+    if (!method) {
+      return ApiResponse.error(
+        res,
+        'طريقة السحب غير موجودة',
+        HTTP_STATUS.NOT_FOUND
+      );
+    }
+
+    if (name !== undefined && String(name).trim()) method.name = String(name).trim();
+    if (description !== undefined) method.description = String(description).trim();
+    if (imageUrl !== undefined) method.imageUrl = String(imageUrl).trim();
+    if (requiredFields !== undefined && Array.isArray(requiredFields)) {
+      method.requiredFields = requiredFields.map((f) => String(f).trim()).filter(Boolean);
+    }
+    if (isActive !== undefined) method.isActive = Boolean(isActive);
+    if (sortOrder !== undefined && !isNaN(Number(sortOrder))) {
+      method.sortOrder = Number(sortOrder);
+    }
+
+    await method.save();
+    return ApiResponse.success(res, method, 'تم تحديث طريقة السحب الخارجي بنجاح');
+  } catch (error) {
+    return ApiResponse.error(res, error.message);
+  }
+};
+
+export const deleteExternalPayoutMethod = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const method = await SalaryExternalPayoutMethod.findByIdAndDelete(id);
+    if (!method) {
+      return ApiResponse.error(
+        res,
+        'طريقة السحب غير موجودة',
+        HTTP_STATUS.NOT_FOUND
+      );
+    }
+    return ApiResponse.success(res, null, 'تم حذف طريقة السحب الخارجي بنجاح');
   } catch (error) {
     return ApiResponse.error(res, error.message);
   }
