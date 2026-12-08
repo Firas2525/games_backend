@@ -8,7 +8,6 @@ import {
   rejectApiRequest,
   revokeApiRequest,
   adminRegenerateApiKey,
-  streamPartnerMedia,
   getPartnerProfile,
   getPartnerCategories,
   getPartnerSubCategories,
@@ -32,13 +31,6 @@ const appRequestLimiter = rateLimitPartner({
   windowMs: 15 * 60 * 1000,
   max: 5,
   keyBy: 'user',
-});
-
-const mediaProxyLimiter = rateLimitPartner({
-  bucket: 'partner_media',
-  windowMs: 60 * 1000,
-  max: 120,
-  keyBy: 'ip',
 });
 
 const partnerGlobalLimiter = rateLimitPartner({
@@ -82,9 +74,6 @@ router.post('/admin/requests/:userId/approve', authenticate, authorize(ROLES.ADM
 router.post('/admin/requests/:userId/reject', authenticate, authorize(ROLES.ADMIN), rejectApiRequest);
 router.post('/admin/requests/:userId/revoke', authenticate, authorize(ROLES.ADMIN), revokeApiRequest);
 router.post('/admin/requests/:userId/regenerate-key', authenticate, authorize(ROLES.ADMIN), adminRegenerateApiKey);
-
-// 2.5 Opaque encrypted media proxy (masks upstream provider image domains)
-router.get('/media/:token', mediaProxyLimiter, streamPartnerMedia);
 
 // 3. External Partner / Developer API routes (API Key Authenticated - acts strictly as the key owner)
 router.get('/profile', authenticateApiKey, partnerGlobalLimiter, detailsAndStatusLimiter, getPartnerProfile);

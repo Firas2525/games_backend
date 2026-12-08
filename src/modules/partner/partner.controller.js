@@ -36,21 +36,9 @@ const extractUserCustomProfit = (user) => {
 
 // =====================================================================
 // Provider Confidentiality & Privacy Sanitizers
-// Ensures NO upstream provider names, IDs, domains, or raw payloads
+// Ensures NO upstream provider names, IDs, or raw payloads
 // ever leak in any Partner API response.
 // =====================================================================
-
-const MEDIA_SECRET_KEY = crypto
-  .createHash('sha256')
-  .update(
-    process.env.JWT_SECRET ||
-      process.env.PARTNER_MEDIA_SECRET ||
-      'gold_sm_partner_media_secret_v1'
-  )
-  .digest();
-
-const UPSTREAM_HOST_REGEX =
-  /(sw-games\.net|sw-games|brand-one-card\.com|brand1-card\.com|brand1card|auto1card\.com|auto1card|syria-card|syriacard|znet\.tr|127\.0\.0\.1:8000)/i;
 
 const PROVIDER_URL_REGEX =
   /https?:\/\/[^\s"'<>]*?(?:sw-games\.net|brand-one-card\.com|brand1-card\.com|auto1card\.com|syria-card|znet\.tr)[^\s"'<>]*/gi;
@@ -69,49 +57,9 @@ const scrubProviderText = (val, { emptyOnMatch = false } = {}) => {
   return text;
 };
 
-const encryptMediaToken = (targetUrl) => {
-  const iv = crypto.randomBytes(12);
-  const cipher = crypto.createCipheriv('aes-256-gcm', MEDIA_SECRET_KEY, iv);
-  const encrypted = Buffer.concat([
-    cipher.update(String(targetUrl), 'utf8'),
-    cipher.final(),
-  ]);
-  const authTag = cipher.getAuthTag();
-  return Buffer.concat([iv, authTag, encrypted]).toString('base64url');
-};
+const cleanImageUrl = (url) => (typeof url === 'string' ? url.trim() : '');
 
-const decryptMediaToken = (token) => {
-  const raw = Buffer.from(String(token || ''), 'base64url');
-  if (raw.length < 29) {
-    throw new Error('Invalid media token');
-  }
-  const iv = raw.subarray(0, 12);
-  const authTag = raw.subarray(12, 28);
-  const ciphertext = raw.subarray(28);
-  const decipher = crypto.createDecipheriv('aes-256-gcm', MEDIA_SECRET_KEY, iv);
-  decipher.setAuthTag(authTag);
-  const decrypted = Buffer.concat([decipher.update(ciphertext), decipher.final()]);
-  return decrypted.toString('utf8');
-};
-
-const maskProviderImageUrl = (url, req) => {
-  if (!url || typeof url !== 'string') return '';
-  const trimmed = url.trim();
-  if (!trimmed) return '';
-  if (trimmed.startsWith('data:image/')) return trimmed;
-
-  if (UPSTREAM_HOST_REGEX.test(trimmed)) {
-    try {
-      const token = encryptMediaToken(trimmed);
-      return `${getPublicBaseUrl(req)}/media/${token}`;
-    } catch (_) {
-      return '';
-    }
-  }
-  return trimmed;
-};
-
-const sanitizeProductForPartner = (p, req) => {
+const sanitizeProductForPartner = (p) => {
   if (!p || typeof p !== 'object') return p;
   const rawName = scrubProviderText(p.name || '', { emptyOnMatch: true });
   const rawCat = scrubProviderText(p.category || '', { emptyOnMatch: true });
@@ -124,7 +72,7 @@ const sanitizeProductForPartner = (p, req) => {
     mainCategory: p.mainCategory || '',
     subCategoryId: p.subCategoryId ? String(p.subCategoryId) : null,
     subCategoryName: rawSubCat,
-    image: maskProviderImageUrl(p.image || '', req),
+    image: cleanImageUrl(p.image),
     price: Number(p.price ?? p.sellingPrice ?? 0),
     priceBeforeDiscount:
       p.priceBeforeDiscount !== null && p.priceBeforeDiscount !== undefined
@@ -176,14 +124,14 @@ const sanitizePackageForPartner = (pkg, parentProductId = '', hasSharedProductId
   };
 };
 
-const sanitizeSubCategoryForPartner = (sc, req, includeProducts = false) => {
+const sanitizeSubCategoryForPartner = (sc, includeProducts = false) => {
   if (!sc || typeof sc !== 'object') return sc;
   const base = {
     id: String(sc.id || sc._id || ''),
     name: scrubProviderText(sc.name || '', { emptyOnMatch: true }) || sc.name || '',
     mainCategory: sc.mainCategory || '',
     parentId: sc.parentId ? String(sc.parentId) : null,
-    imageUrl: maskProviderImageUrl(sc.imageUrl || '', req),
+    imageUrl: cleanImageUrl(sc.imageUrl),
     productCount: Number(sc.productCount ?? sc.totalProductCount ?? 0),
     directCount: Number(sc.directCount || 0),
     totalProductCount: Number(sc.totalProductCount || 0),
@@ -195,14 +143,14 @@ const sanitizeSubCategoryForPartner = (sc, req, includeProducts = false) => {
 
   if (includeProducts) {
     base.products = Array.isArray(sc.products)
-      ? sc.products.map((p) => sanitizeProductForPartner(p, req))
+      ? sc.products.map((p) => sanitizeProductForPartner(p))
       : [];
   }
 
   return base;
 };
 
-const sanitizeCategoryForPartner = (cat, req) => {
+const sanitizeCategoryForPartner = (cat) => {
   if (!cat || typeof cat !== 'object') return cat;
   return {
     id: String(cat.id || cat._id || ''),
@@ -211,13 +159,13 @@ const sanitizeCategoryForPartner = (cat, req) => {
     subtitle: scrubProviderText(cat.subtitle || ''),
     icon: cat.icon || '',
     color: cat.color || '',
-    imageUrl: maskProviderImageUrl(cat.imageUrl || '', req),
+    imageUrl: cleanImageUrl(cat.imageUrl),
     sortOrder: Number(cat.sortOrder || 0),
     productCount: Number(cat.productCount || 0),
   };
 };
 
-const sanitizeOrderForPartner = (o, req) => {
+const sanitizeOrderForPartner = (o) => {
   if (!o || typeof o !== 'object') return o;
   const rawImages = Array.isArray(o.responseImages) ? o.responseImages : [];
 
@@ -236,7 +184,7 @@ const sanitizeOrderForPartner = (o, req) => {
     targetId: o.targetId || '',
     extraFields: o.extraFields || {},
     deliveryDetails: scrubProviderText(o.deliveryDetails || ''),
-    responseImages: rawImages.map((img) => maskProviderImageUrl(img, req)).filter(Boolean),
+    responseImages: rawImages.map((img) => cleanImageUrl(img)).filter(Boolean),
     failureReason: scrubProviderText(o.failureReason || ''),
     executionDurationText: o.executionDurationText || '',
     completedAt: o.completedAt || null,
@@ -586,61 +534,6 @@ export const adminRegenerateApiKey = asyncHandler(async (req, res) => {
 //    disclosure and strict per-user caching + rate-limiting.
 // =====================================================================
 
-export const streamPartnerMedia = asyncHandler(async (req, res) => {
-  let targetUrl;
-  try {
-    targetUrl = decryptMediaToken(req.params.token);
-  } catch (_) {
-    throw new ApiError('Media not found', HTTP_STATUS.NOT_FOUND);
-  }
-
-  let parsed;
-  try {
-    parsed = new URL(targetUrl);
-  } catch (_) {
-    throw new ApiError('Invalid media URL', HTTP_STATUS.BAD_REQUEST);
-  }
-
-  if (!['http:', 'https:'].includes(parsed.protocol)) {
-    throw new ApiError('Forbidden media protocol', HTTP_STATUS.FORBIDDEN);
-  }
-
-  const controller = new AbortController();
-  const timeout = setTimeout(() => controller.abort(), 12000);
-  try {
-    const upstream = await fetch(parsed.toString(), {
-      signal: controller.signal,
-      headers: {
-        Accept: 'image/*,*/*;q=0.8',
-      },
-    });
-    clearTimeout(timeout);
-
-    if (!upstream.ok) {
-      throw new ApiError('Media unavailable', HTTP_STATUS.NOT_FOUND);
-    }
-
-    const contentType = String(upstream.headers.get('content-type') || '').toLowerCase();
-    if (!contentType.startsWith('image/')) {
-      throw new ApiError('Unsupported media type', HTTP_STATUS.UNPROCESSABLE_ENTITY);
-    }
-
-    const arrayBuf = await upstream.arrayBuffer();
-    if (arrayBuf.byteLength > 5 * 1024 * 1024) {
-      throw new ApiError('Media exceeds size limit', HTTP_STATUS.PAYLOAD_TOO_LARGE);
-    }
-
-    res.setHeader('Content-Type', contentType);
-    res.setHeader('Cache-Control', 'public, max-age=3600');
-    res.setHeader('X-Content-Type-Options', 'nosniff');
-    return res.status(200).send(Buffer.from(arrayBuf));
-  } catch (err) {
-    clearTimeout(timeout);
-    if (err instanceof ApiError) throw err;
-    throw new ApiError('Media fetch failed', HTTP_STATUS.BAD_GATEWAY);
-  }
-});
-
 export const getPartnerProfile = asyncHandler(async (req, res) => {
   const u = await User.findById(req.user._id)
     .select('userCode name email currency balance coins')
@@ -687,16 +580,16 @@ export const getPartnerCategories = asyncHandler(async (req, res) => {
       )
     );
     const enriched = categories.map((cat, idx) => ({
-      ...sanitizeCategoryForPartner(cat, req),
+      ...sanitizeCategoryForPartner(cat),
       subCategories: (subResults[idx] || []).map((sc) =>
-        sanitizeSubCategoryForPartner(sc, req, includeProducts)
+        sanitizeSubCategoryForPartner(sc, includeProducts)
       ),
     }));
     serverCache.set(cacheKey, enriched, 90);
     return ApiResponse.success(res, { categories: enriched }, 'Categories fetched successfully');
   }
 
-  const sanitizedCats = (categories || []).map((cat) => sanitizeCategoryForPartner(cat, req));
+  const sanitizedCats = (categories || []).map((cat) => sanitizeCategoryForPartner(cat));
   serverCache.set(cacheKey, sanitizedCats, 90);
   return ApiResponse.success(res, { categories: sanitizedCats }, 'Categories fetched successfully');
 });
@@ -722,7 +615,7 @@ export const getPartnerSubCategories = asyncHandler(async (req, res) => {
     userCustomProfit
   );
   const sanitized = (subs || []).map((sc) =>
-    sanitizeSubCategoryForPartner(sc, req, includeProducts)
+    sanitizeSubCategoryForPartner(sc, includeProducts)
   );
   serverCache.set(cacheKey, sanitized, 90);
   return ApiResponse.success(res, { subCategories: sanitized }, 'Subcategories fetched successfully');
@@ -757,7 +650,7 @@ export const getPartnerProducts = asyncHandler(async (req, res) => {
   const startIdx = (page - 1) * limit;
   const slice = allProducts.slice(startIdx, startIdx + limit);
 
-  const sanitizedProducts = slice.map((p) => sanitizeProductForPartner(p, req));
+  const sanitizedProducts = slice.map((p) => sanitizeProductForPartner(p));
   const sanitizedCategories = Array.from(
     new Set(sanitizedProducts.map((p) => p.category).filter(Boolean))
   );
@@ -811,7 +704,7 @@ export const getPartnerProductById = asyncHandler(async (req, res) => {
     throw new ApiError('المنتج غير متاح حالياً', HTTP_STATUS.NOT_FOUND);
   }
 
-  const sanitizedProduct = sanitizeProductForPartner(details.product, req);
+  const sanitizedProduct = sanitizeProductForPartner(details.product);
   const rawPackages = Array.isArray(details.packages) ? details.packages : [];
   const pkgProdIds = rawPackages.map((p) => String(p?.productId || ''));
   const hasSharedProductIds =
@@ -885,7 +778,7 @@ export const createPartnerOrder = asyncHandler(async (req, res) => {
   return ApiResponse.success(
     res,
     {
-      order: sanitizeOrderForPartner(result.order, req),
+      order: sanitizeOrderForPartner(result.order),
       balanceAfter: freshUser ? Number(freshUser.balance || 0) : Number(result.user?.balance || 0),
       currency: freshUser?.currency || req.user.currency || 'USD',
     },
@@ -945,7 +838,7 @@ export const getPartnerOrdersStatus = asyncHandler(async (req, res) => {
     if (o.orderId) foundKeys.add(String(o.orderId));
     if (o._id) foundKeys.add(String(o._id));
     const enriched = ordersService.enrichOrderWithInvoiceMeta(o);
-    return sanitizeOrderForPartner(enriched, req);
+    return sanitizeOrderForPartner(enriched);
   });
 
   const notFoundIds = uniqueIds.filter((id) => !foundKeys.has(id));
