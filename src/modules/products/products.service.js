@@ -1597,9 +1597,24 @@ export const getSubCategories = async (
     }
   }
 
+  // Helper to resolve authoritative service/category label for user-facing responses
+  const isGenericCategoryLabel = (val) => {
+    const s = String(val || '').trim().toLowerCase();
+    return !s || s === 'عام' || s === 'عامة' || s === 'uncategorized' || s === 'العناصر الجديدة' || s === 'ألعاب رؤيا' || s === 'بطاقات وخدمات';
+  };
   let result = subCategories.map((sc) => {
     const sIdStr = sc._id.toString();
-    const scProducts = productsBySubId[sIdStr] || [];
+    const scProducts = (productsBySubId[sIdStr] || []).map((p) => {
+      const folderName = !isGenericCategoryLabel(p.subCategoryName)
+        ? p.subCategoryName.trim()
+        : (!isGenericCategoryLabel(sc.name) ? sc.name.trim() : '');
+      const resolvedCategory = folderName || (p.isNameOverridden && p.customName ? p.customName.trim() : '') || (!isGenericCategoryLabel(p.category) ? p.category.trim() : (p.name || p.category));
+      return {
+        ...p,
+        subCategoryName: folderName || p.subCategoryName || sc.name || '',
+        category: resolvedCategory,
+      };
+    });
     scProducts.sort((a, b) => {
       const pA = a.sellingPrice && a.sellingPrice > 0 ? a.sellingPrice : (a.price || a.originalPrice || 0);
       const pB = b.sellingPrice && b.sellingPrice > 0 ? b.sellingPrice : (b.price || b.originalPrice || 0);
@@ -1923,6 +1938,7 @@ export const bulkAssignSubCategory = async ({ productIds, subCategoryId, subCate
     subCategoryId: finalSubId || null,
     subCategoryName: finalSubName || '',
     subCategoryImage: finalSubImage || '',
+    category: (finalSubName && finalSubName.trim()) ? finalSubName.trim() : 'عام',
     isCategoryOverridden: true,
   };
   if (mainCategory) {
@@ -2144,9 +2160,21 @@ export const getUserProducts = async (query = {}, userCurrency = null, userCusto
       }
     }
 
+    const rawSubName = (doc.subCategoryName || '').trim();
+    const isGenericCat = (val) => {
+      const s = String(val || '').trim().toLowerCase();
+      return !s || s === 'عام' || s === 'عامة' || s === 'uncategorized' || s === 'العناصر الجديدة' || s === 'ألعاب رؤيا' || s === 'بطاقات وخدمات';
+    };
+    const resolvedCategory = !isGenericCat(rawSubName)
+      ? rawSubName
+      : (doc.isNameOverridden && (doc.customName || doc.name)
+        ? String(doc.customName || doc.name).trim()
+        : (doc.category || doc.name));
+
     return {
       ...doc,
       id: doc._id ? doc._id.toString() : doc.id,
+      category: resolvedCategory,
       currency: finalCurrency,
       costPrice: convertedCost,
       originalPrice: convertedCost,
@@ -2200,6 +2228,23 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   if (!product) {
     throw new ApiError('Product not found', HTTP_STATUS.NOT_FOUND);
   }
+
+  let liveSubCategoryName = (product.subCategoryName || '').trim();
+  if (product.subCategoryId && mongoose.Types.ObjectId.isValid(product.subCategoryId)) {
+    const subDoc = await SubCategory.findById(product.subCategoryId).select('name').lean();
+    if (subDoc?.name && subDoc.name.trim()) {
+      liveSubCategoryName = subDoc.name.trim();
+    }
+  }
+  const isGenericDetailsCat = (val) => {
+    const s = String(val || '').trim().toLowerCase();
+    return !s || s === 'عام' || s === 'عامة' || s === 'uncategorized' || s === 'العناصر الجديدة' || s === 'ألعاب رؤيا' || s === 'بطاقات وخدمات';
+  };
+  const resolvedProductCategory = !isGenericDetailsCat(liveSubCategoryName)
+    ? liveSubCategoryName
+    : (product.isNameOverridden && (product.customName || product.name)
+      ? String(product.customName || product.name).trim()
+      : (product.category || product.name));
 
   const [settings, profitMaps] = await Promise.all([
     getSettings(),
@@ -2419,6 +2464,8 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
     return {
       product: {
         ...product,
+        subCategoryName: liveSubCategoryName || product.subCategoryName || '',
+        category: resolvedProductCategory,
         requiredFields: resolvedProductRequiredFields,
         minCount: rootCounts.minCount,
         maxCount: rootCounts.maxCount,
@@ -2537,7 +2584,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
               Array.isArray(pkg.params_info) && pkg.params_info.length > 0
                 ? pkg.params_info.map((info) => info?.label || info?.key || '').filter(Boolean)
                 : (Array.isArray(pkg.params) && pkg.params.length > 0 ? pkg.params : []),
-            categoryName: pkg.category_name || product.category,
+            categoryName: !isGenericDetailsCat(liveSubCategoryName) ? liveSubCategoryName : (pkg.category_name || resolvedProductCategory),
             available: pkg.available !== false,
             minCount,
             maxCount,
@@ -2546,7 +2593,11 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         });
 
         return {
-          product,
+          product: {
+            ...product,
+            subCategoryName: liveSubCategoryName || product.subCategoryName || '',
+            category: resolvedProductCategory,
+          },
           source: product.source || 'brand1card',
           providerLiveData: json,
           providerRawPayload: product.rawPayload || null,
@@ -2658,6 +2709,8 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
   return {
     product: {
       ...(product.toObject ? product.toObject() : product),
+      subCategoryName: liveSubCategoryName || product.subCategoryName || '',
+      category: resolvedProductCategory,
       currency: resolvedCustomCurrency,
       price: customUserPrice,
       sellingPrice: customUserPrice,

@@ -193,9 +193,11 @@ export const executePurchase = async ({
       activeItem.name ||
       product?.name ||
       finalProductName;
+    const rawSubCat = (activeItem.subCategoryName || product?.subCategoryName || '').trim();
+    const hasRealSubCat = rawSubCat && !['عام', 'عامة', 'uncategorized', 'العناصر الجديدة'].includes(rawSubCat.toLowerCase());
     finalCategory =
+      (hasRealSubCat ? rawSubCat : null) ||
       activeItem.category ||
-      activeItem.subCategoryName ||
       product?.category ||
       finalCategory;
     finalImage =
