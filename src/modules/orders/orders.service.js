@@ -433,7 +433,10 @@ export const executePurchase = async ({
         : resolvedUnitSellingPrice;
   }
 
-  const validQuantity = Math.max(1, Number(quantity) || 1);
+  const rawParsedQty = Number(quantity);
+  const validQuantity = (!isNaN(rawParsedQty) && rawParsedQty > 0)
+    ? Number(rawParsedQty.toFixed(6))
+    : 1;
 
   // Validate quantity against product/package minCount & maxCount
   const rawPayload = activeItem?.rawPayload || {};
@@ -450,31 +453,31 @@ export const executePurchase = async ({
     rawPayload.max ??
     (rawPayload.qty_values && typeof rawPayload.qty_values === 'object' && !Array.isArray(rawPayload.qty_values) ? rawPayload.qty_values.max : null);
 
-  const effectiveMin = rawMin && Number(rawMin) > 0
-    ? parseInt(rawMin, 10)
+  const effectiveMin = rawMin !== null && rawMin !== undefined && Number(rawMin) > 0
+    ? Number(rawMin)
     : (activeItem?.minCount && Number(activeItem.minCount) > 0 ? Number(activeItem.minCount) : 1);
 
-  const effectiveMax = rawMax && Number(rawMax) > 0
-    ? parseInt(rawMax, 10)
+  const effectiveMax = rawMax !== null && rawMax !== undefined && Number(rawMax) > 0
+    ? Number(rawMax)
     : (activeItem?.maxCount && Number(activeItem.maxCount) > 0 ? Number(activeItem.maxCount) : null);
 
   const rawQtyValues = activeItem?.qtyValues || rawPayload.qty_values || rawPayload.qtyValues || null;
   if (Array.isArray(rawQtyValues) && rawQtyValues.length > 0) {
     const validValues = rawQtyValues.map(Number).filter((v) => !isNaN(v));
-    if (validValues.length > 0 && !validValues.includes(validQuantity)) {
+    if (validValues.length > 0 && !validValues.some((v) => Math.abs(v - validQuantity) < 1e-6)) {
       throw new ApiError(
         `الكمية غير صحيحة. القيم المتاحة هي: ${validValues.join(', ')}`,
         HTTP_STATUS.BAD_REQUEST
       );
     }
   } else {
-    if (validQuantity < effectiveMin) {
+    if (validQuantity + 1e-9 < effectiveMin) {
       throw new ApiError(
         `الكمية غير صحيحة. أقل كمية مسموح بها لهذا المنتج هي ${effectiveMin}`,
         HTTP_STATUS.BAD_REQUEST
       );
     }
-    if (effectiveMax && validQuantity > effectiveMax) {
+    if (effectiveMax && validQuantity - 1e-9 > effectiveMax) {
       throw new ApiError(
         `الكمية غير صحيحة. أقصى كمية مسموح بها لهذا المنتج هي ${effectiveMax}`,
         HTTP_STATUS.BAD_REQUEST
@@ -1208,7 +1211,7 @@ const resolveAndRepairCustomOrderFinancials = (o, ordersToBackfill = [], fallbac
     fallbackProduct;
 
   if (isCustomOrder && prod && userPrice > 0) {
-    const qty = Math.max(1, Number(o.quantity) || 1);
+    const qty = Number(o.quantity) > 0 ? Number(o.quantity) : 1;
     const prodCurr = String(prod.currency || '$').toUpperCase();
     const isProdSyp = prodCurr === 'SYP' || prodCurr === 'ل.س';
     const sameCurrency = isSyp === isProdSyp;

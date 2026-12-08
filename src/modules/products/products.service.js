@@ -2309,16 +2309,16 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         : null);
 
     const parsedRawMin =
-      rawMin !== null && rawMin !== undefined && !isNaN(Number(rawMin))
-        ? parseInt(rawMin, 10)
+      rawMin !== null && rawMin !== undefined && !isNaN(Number(rawMin)) && Number(rawMin) > 0
+        ? Number(rawMin)
         : null;
     const parsedRawMax =
-      rawMax !== null && rawMax !== undefined && !isNaN(Number(rawMax))
-        ? parseInt(rawMax, 10)
+      rawMax !== null && rawMax !== undefined && !isNaN(Number(rawMax)) && Number(rawMax) > 0
+        ? Number(rawMax)
         : null;
 
     let minCount = 1;
-    if (pkg.minCount && Number(pkg.minCount) > 1) {
+    if (pkg.minCount && Number(pkg.minCount) > 0 && Number(pkg.minCount) !== 1) {
       minCount = Number(pkg.minCount);
     } else if (parsedRawMin && parsedRawMin > 0) {
       minCount = parsedRawMin;
@@ -2525,13 +2525,13 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
 
         const packages = items.map((pkg) => {
           let minCount =
-            pkg.min_count || pkg.minCount
-              ? parseInt(pkg.min_count || pkg.minCount)
-              : product.minCount || 1;
+            (pkg.min_count ?? pkg.minCount) !== undefined && Number(pkg.min_count ?? pkg.minCount) > 0
+              ? Number(pkg.min_count ?? pkg.minCount)
+              : (Number(product.minCount) > 0 ? Number(product.minCount) : 1);
           let maxCount =
-            pkg.max_count || pkg.maxCount
-              ? parseInt(pkg.max_count || pkg.maxCount)
-              : product.maxCount || null;
+            (pkg.max_count ?? pkg.maxCount) !== undefined && Number(pkg.max_count ?? pkg.maxCount) > 0
+              ? Number(pkg.max_count ?? pkg.maxCount)
+              : (Number(product.maxCount) > 0 ? Number(product.maxCount) : null);
           let qtyValues = product.qtyValues || null;
 
           if (
@@ -2539,8 +2539,8 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
             typeof pkg.qty_values === 'object' &&
             !Array.isArray(pkg.qty_values)
           ) {
-            minCount = pkg.qty_values.min ? parseInt(pkg.qty_values.min) : minCount;
-            maxCount = pkg.qty_values.max ? parseInt(pkg.qty_values.max) : maxCount;
+            minCount = Number(pkg.qty_values.min) > 0 ? Number(pkg.qty_values.min) : minCount;
+            maxCount = Number(pkg.qty_values.max) > 0 ? Number(pkg.qty_values.max) : maxCount;
           } else if (Array.isArray(pkg.qty_values)) {
             qtyValues = pkg.qty_values.map(Number).filter((v) => !isNaN(v));
           }
