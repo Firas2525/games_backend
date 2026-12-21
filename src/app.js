@@ -160,7 +160,7 @@ app.get('/test-brand', async (req, res) => {
     const apiUrl =
       req.query.url ||
       process.env.BRAND1CARD_API_URL ||
-      'https://api.brand-one-card.com/client/api/products';
+      'https://api.brandcard-edge.com/client/api/products';
     const ipRes = await fetch('https://api.ipify.org?format=json')
       .then((r) => r.json())
       .catch(() => ({ ip: 'unknown' }));

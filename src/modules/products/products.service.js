@@ -111,7 +111,7 @@ export const fetchBrand1Card = async () => {
 
     const apiUrl =
       process.env.BRAND1CARD_API_URL ||
-      'https://api.brand-one-card.com/client/api/products';
+      'https://api.brandcard-edge.com/client/api/products';
 
     const res = await fetch(apiUrl, {
       headers: {
@@ -2492,7 +2492,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
           '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
 
         const baseUrl = product.source === 'brand1card'
-          ? (process.env.BRAND1CARD_API_URL || 'https://api.brand-one-card.com/client/api/products')
+          ? (process.env.BRAND1CARD_API_URL || 'https://api.brandcard-edge.com/client/api/products')
           : 'https://api.brand1-card.com/client/api/products';
 
         const res = await fetch(

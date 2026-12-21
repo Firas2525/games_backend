@@ -56,7 +56,7 @@ export const normalizeBrand1CardProduct = (item) => {
   if (item.category_img) {
     image = item.category_img.startsWith('http')
       ? item.category_img
-      : `https://api.brand-one-card.com/${item.category_img.replace(/^\/+/, '')}`;
+      : `https://api.brandcard-edge.com/${item.category_img.replace(/^\/+/, '')}`;
   }
 
   return {

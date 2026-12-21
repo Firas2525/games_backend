@@ -310,7 +310,7 @@ export const probeProviderOrderExistence = async ({ source, orderUuid, isSyp = f
       const probeCtrl = new AbortController();
       const probeTimeout = setTimeout(() => probeCtrl.abort(), 6000);
       try {
-        const url = `https://api.brand-one-card.com/client/api/checkOrder/${orderUuid}`;
+        const url = `https://api.brandcard-edge.com/client/api/checkOrder/${orderUuid}`;
         const res = await fetch(url, {
           headers: { 'api-token': token, Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
           signal: probeCtrl.signal,
@@ -341,7 +341,7 @@ export const probeProviderOrderExistence = async ({ source, orderUuid, isSyp = f
 
         // Secondary probe if orderUuid is a numeric provider order ID
         if (orderUuid && /^\d+$/.test(String(orderUuid).trim())) {
-          const checkUrl = `https://api.brand-one-card.com/client/api/check?orders=[${orderUuid}]`;
+          const checkUrl = `https://api.brandcard-edge.com/client/api/check?orders=[${orderUuid}]`;
           const res2 = await fetch(checkUrl, {
             headers: { 'api-token': token, Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
             signal: probeCtrl.signal,
@@ -460,7 +460,7 @@ export const dispatchProviderOrder = async ({
       brandParams.player_id = targetId;
     }
     const queryString = new URLSearchParams(brandParams).toString();
-    targetUrl = `https://api.brand-one-card.com/client/api/newOrder/${externalId}/params?${queryString}`;
+    targetUrl = `https://api.brandcard-edge.com/client/api/newOrder/${externalId}/params?${queryString}`;
     headers = {
       'api-token': token,
       Accept: 'application/json',
@@ -853,7 +853,7 @@ export const checkExternalOrderStatus = async (order) => {
       const token =
         process.env.BRAND1CARD_API_TOKEN ||
         '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
-      const url = `https://api.brand-one-card.com/client/api/check?orders=[${providerOrderId}]`;
+      const url = `https://api.brandcard-edge.com/client/api/check?orders=[${providerOrderId}]`;
       const checkStart = Date.now();
       const res = await fetch(url, {
         headers: { 'api-token': token, Accept: 'application/json', 'User-Agent': BROWSER_USER_AGENT },
