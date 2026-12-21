@@ -41,10 +41,10 @@ const extractUserCustomProfit = (user) => {
 // =====================================================================
 
 const PROVIDER_URL_REGEX =
-  /https?:\/\/[^\s"'<>]*?(?:sw-games\.net|brand-one-card\.com|brand1-card\.com|auto1card\.com|syria-card|znet\.tr)[^\s"'<>]*/gi;
+  /https?:\/\/[^\s"'<>]*?(?:sw-games\.net|brandcard-edge\.com|brand-one-card\.com|brand1-card\.com|auto1card\.com|syria-card|znet\.tr)[^\s"'<>]*/gi;
 
 const PROVIDER_KEYWORD_REGEX =
-  /(\u0631\u0624\u064a\u0627\s*\u062f\u0648\u0644\u0627\u0631|\u0631\u0624\u064a\u0627\s*\u0644\u064a\u0631\u0629|\u0623\u0644\u0639\u0627\u0628\s*\u0631\u0624\u064a\u0627|\u0631\u0624\u064a\u0627|\u0628\u0631\u0627\u0646\u062f\s*\u0648\u0646\s*\u0643\u0627\u0631\u062f|\u0633\u064a\u0631\u064a\u0627\s*\u0643\u0627\u0631\u062f|\u0645\u0632\u0648\u062f\u064a\s*\u0627\u0644\u062e\u0627\u0635|sw-games(?:\.net)?|sw_games|roya_usd|roya_syp|roya|brand-one-card(?:\.com)?|brand1-card(?:\.com)?|brand1card|brand\s+one\s+card|auto1card|syria_card|syriacard|syria\s+card)/gi;
+  /(\u0631\u0624\u064a\u0627\s*\u062f\u0648\u0644\u0627\u0631|\u0631\u0624\u064a\u0627\s*\u0644\u064a\u0631\u0629|\u0623\u0644\u0639\u0627\u0628\s*\u0631\u0624\u064a\u0627|\u0631\u0624\u064a\u0627|\u0628\u0631\u0627\u0646\u062f\s*\u0648\u0646\s*\u0643\u0627\u0631\u062f|\u0633\u064a\u0631\u064a\u0627\s*\u0643\u0627\u0631\u062f|\u0645\u0632\u0648\u062f\u064a\s*\u0627\u0644\u062e\u0627\u0635|sw-games(?:\.net)?|sw_games|roya_usd|roya_syp|roya|brandcard-edge(?:\.com)?|brand-one-card(?:\.com)?|brand1-card(?:\.com)?|brand1card|brand\s+one\s+card|auto1card|syria_card|syriacard|syria\s+card)/gi;
 
 const scrubProviderText = (val, { emptyOnMatch = false } = {}) => {
   if (val === null || val === undefined) return '';

@@ -280,6 +280,7 @@ export const executePurchase = async ({
 
     // 2. Resolve true base cost and selling price
     const isCustom = source === 'custom' || product?.source === 'custom' || activeItem?.source === 'custom';
+    const isExchangeProduct = Boolean(activeItem?.isExchange ?? product?.isExchange);
     const settings = await getSettings();
     const globalProfitPercentage = settings.profitPercentage || 0;
     let nominalProfitPercentage = globalProfitPercentage;
@@ -374,7 +375,9 @@ export const executePurchase = async ({
     const hasCustomUserProfit = (userCustomProfit !== null && userCustomProfit !== undefined && !isNaN(userCustomProfit));
     let priceBeforeDiscount;
     if (isCustom) {
-      if (hasCustomUserProfit && baseCost > 0) {
+      if (isExchangeProduct) {
+        priceBeforeDiscount = regularSellingPrice;
+      } else if (hasCustomUserProfit && baseCost > 0) {
         const customCalculated = profitPercentage > 0
           ? (baseCost >= 1 ? Number((baseCost * (1 + profitPercentage / 100)).toFixed(4)) : Number((baseCost * (1 + profitPercentage / 100)).toFixed(8)))
           : baseCost;
@@ -408,7 +411,7 @@ export const executePurchase = async ({
       priceBeforeDiscount = smartRound(priceBeforeDiscount / exchangeRate);
     }
 
-    const minProfitFloor = hasCustomUserProfit ? 0.4 : 0;
+    const minProfitFloor = hasCustomUserProfit && !isExchangeProduct ? 0.4 : 0;
     let calculatedSellingPrice = priceBeforeDiscount;
     if (discountPercent > 0 && exchangeAdjustedCost > 0) {
       const netProfit = Math.max(minProfitFloor, profitPercentage - discountPercent);
@@ -419,11 +422,15 @@ export const executePurchase = async ({
     }
 
     // STOP-LOSS FLOOR PRICE: minimum profit guaranteed to admin in all circumstances
-    const floorPrice = minProfitFloor > 0
-      ? (exchangeAdjustedCost >= 1 ? Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(4)) : Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(8)))
-      : exchangeAdjustedCost;
+    const floorPrice = isExchangeProduct
+      ? 0
+      : (minProfitFloor > 0
+        ? (exchangeAdjustedCost >= 1 ? Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(4)) : Number((exchangeAdjustedCost * (1 + minProfitFloor / 100)).toFixed(8)))
+        : exchangeAdjustedCost);
 
-    const finalSellingPrice = Math.max(calculatedSellingPrice, floorPrice);
+    const finalSellingPrice = isExchangeProduct
+      ? calculatedSellingPrice
+      : Math.max(calculatedSellingPrice, floorPrice);
 
     // Unit selling price charged to user:
     const resolvedUnitSellingPrice = finalSellingPrice > 0
@@ -498,7 +505,6 @@ export const executePurchase = async ({
       : Number((unitCost * validQuantity).toFixed(4));
 
     // Exchange / Drain product (منتج تصريف)
-    const isExchangeProduct = Boolean(activeItem?.isExchange ?? product?.isExchange);
     const unitsPerDollar = Number(activeItem?.unitsPerDollar ?? product?.unitsPerDollar) || 1;
     const exchangeUnitName = (activeItem?.exchangeUnitName || product?.exchangeUnitName || 'وحدة').trim();
 

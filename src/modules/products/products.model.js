@@ -150,6 +150,11 @@ const productSchema = new mongoose.Schema(
       type: Number,
       default: 1,
     },
+    costUnitsPerDollar: {
+      type: Number,
+      default: null,
+      select: false,
+    },
     rawPayload: {
       type: mongoose.Schema.Types.Mixed,
       default: null,

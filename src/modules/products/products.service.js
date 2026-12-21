@@ -14,6 +14,8 @@ import { serverCache } from '../../utils/memoryCache.js';
 
 const BROWSER_USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
+const BRAND1CARD_API_URL =
+  'https://api.brandcard-edge.com/client/api/products';
 
 /**
  * Accurately formats and preserves smart price precision:
@@ -109,9 +111,7 @@ export const fetchBrand1Card = async () => {
       process.env.BRAND1CARD_API_TOKEN ||
       '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
 
-    const apiUrl =
-      process.env.BRAND1CARD_API_URL ||
-      'https://api.brandcard-edge.com/client/api/products';
+    const apiUrl = BRAND1CARD_API_URL;
 
     const res = await fetch(apiUrl, {
       headers: {
@@ -673,7 +673,7 @@ export const getAdminProducts = async (query = {}) => {
   const filter = andClauses.length > 0 ? (andClauses.length === 1 ? andClauses[0] : { $and: andClauses }) : {};
 
   const products = await Product.find(filter)
-    .select('-rawPayload')
+    .select('-rawPayload +costUnitsPerDollar')
     .sort({ price: 1, name: 1 })
     .lean();
 
@@ -2492,8 +2492,8 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
           '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
 
         const baseUrl = product.source === 'brand1card'
-          ? (process.env.BRAND1CARD_API_URL || 'https://api.brandcard-edge.com/client/api/products')
-          : 'https://api.brand1-card.com/client/api/products';
+          ? BRAND1CARD_API_URL
+          : BRAND1CARD_API_URL;
 
         const res = await fetch(
           `${baseUrl}?products_id=${product.externalId}`,
@@ -2808,6 +2808,7 @@ export const createCustomProduct = async (data) => {
     isExchange = false,
     exchangeUnitName = '',
     unitsPerDollar = 1,
+    costUnitsPerDollar,
   } = data;
 
   if (!name || !name.trim()) {
@@ -2864,10 +2865,25 @@ export const createCustomProduct = async (data) => {
 
   const boolIsExchange = Boolean(isExchange);
   const parsedUnitsPerDollar = Number(unitsPerDollar) > 0 ? Number(unitsPerDollar) : 1;
+  const hasExplicitCostRate =
+    costUnitsPerDollar !== undefined &&
+    costUnitsPerDollar !== null &&
+    String(costUnitsPerDollar).trim() !== '';
+  const parsedCostUnitsPerDollar = boolIsExchange
+    ? hasExplicitCostRate && Number(costUnitsPerDollar) > 0
+      ? Number(costUnitsPerDollar)
+      : (cost > 0 ? 1 / cost : parsedUnitsPerDollar)
+    : null;
+  if (boolIsExchange && hasExplicitCostRate && !(Number(costUnitsPerDollar) > 0)) {
+    throw new ApiError('سعر تكلفة الصرافة يجب أن يكون أكبر من الصفر', HTTP_STATUS.BAD_REQUEST);
+  }
   const unitPriceFromRate = boolIsExchange ? Number((1 / parsedUnitsPerDollar).toFixed(8)) : 0;
-  const hasExplicitCost = originalPrice !== undefined && originalPrice !== null && String(originalPrice).trim() !== '';
-  const resolvedCost = (!hasExplicitCost && boolIsExchange) ? unitPriceFromRate : cost;
-  const resolvedSellingPrice = (finalSellingPrice <= 0 && boolIsExchange) ? unitPriceFromRate : finalSellingPrice;
+  const resolvedCost = boolIsExchange
+    ? Number((1 / parsedCostUnitsPerDollar).toFixed(8))
+    : cost;
+  const resolvedSellingPrice = boolIsExchange
+    ? unitPriceFromRate
+    : finalSellingPrice;
 
   const trimmedCategory = category.trim();
   const trimmedMainCat = resolvedMainCat;
@@ -2917,6 +2933,7 @@ export const createCustomProduct = async (data) => {
     isExchange: boolIsExchange,
     exchangeUnitName: exchangeUnitName ? String(exchangeUnitName).trim() : '',
     unitsPerDollar: parsedUnitsPerDollar,
+    costUnitsPerDollar: parsedCostUnitsPerDollar,
   });
 
   serverCache.clearAll();
@@ -2926,7 +2943,8 @@ export const createCustomProduct = async (data) => {
 
 // 14. Update Custom Product
 export const updateCustomProduct = async (id, data) => {
-  const product = await Product.findOne({ _id: id, source: 'custom' });
+  const product = await Product.findOne({ _id: id, source: 'custom' })
+    .select('+costUnitsPerDollar');
   if (!product) {
     throw new ApiError('المنتج الخاص غير موجود', HTTP_STATUS.NOT_FOUND);
   }
@@ -2950,6 +2968,7 @@ export const updateCustomProduct = async (id, data) => {
     isExchange,
     exchangeUnitName,
     unitsPerDollar,
+    costUnitsPerDollar,
   } = data;
 
   if (name !== undefined) product.name = name.trim();
@@ -2981,12 +3000,53 @@ export const updateCustomProduct = async (id, data) => {
     product.subCategoryImage = targetSub.imageUrl || product.image;
     product.category = targetSub.name;
   }
-  if (originalPrice !== undefined) product.originalPrice = Number(originalPrice);
-  if (price !== undefined) {
-    product.price = Number(price);
-    product.sellingPrice = Number(price);
+  const nextIsExchange = isExchange !== undefined
+    ? Boolean(isExchange)
+    : product.isExchange;
+  if (nextIsExchange) {
+    const nextUnitsPerDollar =
+      Number(unitsPerDollar ?? product.unitsPerDollar) > 0
+        ? Number(unitsPerDollar ?? product.unitsPerDollar)
+        : 1;
+    const previousCostUnitsPerDollar =
+      Number(product.costUnitsPerDollar) > 0
+        ? Number(product.costUnitsPerDollar)
+        : (Number(product.originalPrice) > 0
+          ? 1 / Number(product.originalPrice)
+          : nextUnitsPerDollar);
+    const nextCostUnitsPerDollar =
+      costUnitsPerDollar !== undefined &&
+      costUnitsPerDollar !== null &&
+      String(costUnitsPerDollar).trim() !== ''
+        ? Number(costUnitsPerDollar)
+        : previousCostUnitsPerDollar;
+    if (!(nextCostUnitsPerDollar > 0)) {
+      throw new ApiError('سعر تكلفة الصرافة يجب أن يكون أكبر من الصفر', HTTP_STATUS.BAD_REQUEST);
+    }
+
+    product.isExchange = true;
+    product.unitsPerDollar = nextUnitsPerDollar;
+    product.costUnitsPerDollar = nextCostUnitsPerDollar;
+    product.originalPrice = Number((1 / nextCostUnitsPerDollar).toFixed(8));
+    product.price = Number((1 / nextUnitsPerDollar).toFixed(8));
+    product.sellingPrice = product.price;
+  } else {
+    if (originalPrice !== undefined) product.originalPrice = Number(originalPrice);
+    if (price !== undefined) {
+      product.price = Number(price);
+      product.sellingPrice = Number(price);
+    }
+    if (sellingPrice !== undefined) product.sellingPrice = Number(sellingPrice);
+    if (unitsPerDollar !== undefined) {
+      product.unitsPerDollar = Number(unitsPerDollar) > 0
+        ? Number(unitsPerDollar)
+        : 1;
+    }
+    if (isExchange !== undefined) {
+      product.isExchange = false;
+      product.costUnitsPerDollar = null;
+    }
   }
-  if (sellingPrice !== undefined) product.sellingPrice = Number(sellingPrice);
   if (currency !== undefined) {
     const currNorm = (currency || '').trim().toUpperCase();
     if (currNorm === 'SYP' || currNorm === 'ل.س' || currNorm === 'ليرة') {
@@ -3015,9 +3075,7 @@ export const updateCustomProduct = async (id, data) => {
     }));
   }
   if (note !== undefined) product.note = note.trim();
-  if (isExchange !== undefined) product.isExchange = Boolean(isExchange);
   if (exchangeUnitName !== undefined) product.exchangeUnitName = String(exchangeUnitName).trim();
-  if (unitsPerDollar !== undefined) product.unitsPerDollar = Number(unitsPerDollar) > 0 ? Number(unitsPerDollar) : 1;
 
   await product.save();
   serverCache.clearAll();
