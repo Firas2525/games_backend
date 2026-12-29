@@ -3,6 +3,7 @@ import { connectDB } from './config/db.js';
 import { ENV } from './config/env.js';
 import { autoSyncOnStartup } from './modules/products/products.service.js';
 import { ensureShortUserCodes } from './modules/users/users.service.js';
+import { User } from './modules/users/users.model.js';
 import { startBackgroundOrderSyncWorker } from './modules/orders/orders.service.js';
 import {
   runBannerImagesMigration,
@@ -12,6 +13,19 @@ import {
 const startServer = async () => {
   // Connect to Database
   await connectDB();
+
+  // Sparse unique indexes exclude missing apiKey fields, but index explicit null values.
+  try {
+    const result = await User.updateMany(
+      { apiKey: { $type: 'null' } },
+      { $unset: { apiKey: 1 } }
+    );
+    if (result.modifiedCount > 0) {
+      console.log(`[Startup] Removed ${result.modifiedCount} null API keys.`);
+    }
+  } catch (error) {
+    console.warn('[Startup API Key Cleanup Warning]:', error.message);
+  }
 
   // Ensure all users have short unique 6-digit codes
   ensureShortUserCodes();

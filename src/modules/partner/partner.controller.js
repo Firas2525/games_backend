@@ -432,7 +432,7 @@ export const rejectApiRequest = asyncHandler(async (req, res) => {
   const oldKey = user.apiKey;
   const reason = req.body?.reason ? String(req.body.reason).trim() : '';
   user.apiAccessStatus = 'rejected';
-  user.apiKey = null;
+  user.apiKey = undefined;
   user.apiRejectionReason = reason;
   await user.save();
   invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
@@ -468,7 +468,7 @@ export const revokeApiRequest = asyncHandler(async (req, res) => {
   const oldKey = user.apiKey;
   const reason = req.body?.reason ? String(req.body.reason).trim() : 'تم إيقاف الصلاحية من قبل الإدارة';
   user.apiAccessStatus = 'revoked';
-  user.apiKey = null;
+  user.apiKey = undefined;
   user.apiRejectionReason = reason;
   await user.save();
   invalidatePartnerAuthCache({ apiKey: oldKey, userId: user._id });
