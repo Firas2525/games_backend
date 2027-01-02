@@ -2367,6 +2367,33 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
       ? allCategoryProducts
       : [product, ...allCategoryProducts];
 
+    const liveSwPriceMap = new Map();
+    try {
+      const isSyp = product.source === 'roya_syp';
+      const token = isSyp
+        ? (process.env.SW_GAMES_SYP_TOKEN || 'yzhm54xr2dh6778klm34c5y21')
+        : (process.env.SW_GAMES_TOKEN || process.env.SW_GAMES_USD_TOKEN || 'i1zz8ajhxca9419asucqcmj6z6');
+      const liveRes = await fetch('https://sw-games.net/api/fastapi/products', {
+        headers: {
+          apiToken: token,
+          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (liveRes.ok) {
+        const liveJson = await liveRes.json();
+        const liveItems = liveJson?.data?.products || [];
+        for (const liveItem of liveItems) {
+          const livePrice = Number(liveItem?.price);
+          if (liveItem?.id && livePrice > 0) {
+            liveSwPriceMap.set(String(liveItem.id), livePrice);
+          }
+        }
+      }
+    } catch (_) {}
+
     const packages = list.map((pkg) => {
       const { minCount, maxCount, qtyValues } = resolvePackageCounts(pkg);
 
@@ -2379,12 +2406,15 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
           cleanName(pkg.name);
       }
 
+      const liveCost = liveSwPriceMap.get(String(pkg.externalId || pkg._id));
       const baseCost =
-        pkg.originalPrice && pkg.originalPrice > 0
-          ? pkg.originalPrice
-          : pkg.sellingPrice && pkg.sellingPrice > 0
-            ? pkg.sellingPrice
-            : pkg.price || 0;
+        liveCost > 0
+          ? liveCost
+          : (pkg.originalPrice && pkg.originalPrice > 0
+            ? pkg.originalPrice
+            : pkg.sellingPrice && pkg.sellingPrice > 0
+              ? pkg.sellingPrice
+              : pkg.price || 0);
 
       const priceBeforeDiscount =
         profitPercentage > 0
@@ -2511,7 +2541,7 @@ export const getProductDetails = async (id, userCurrency = null, userCustomProfi
         if (res.ok) {
           const json = await res.json();
           items = Array.isArray(json) ? json : json?.data ? json.data : [json];
-          serverCache.set(liveCacheKey, items, 120);
+          serverCache.set(liveCacheKey, items, 5);
         }
       }
 

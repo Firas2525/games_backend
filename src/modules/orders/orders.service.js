@@ -94,6 +94,95 @@ setInterval(() => {
   }
 }, 15000);
 
+const fetchLiveProviderUnitCost = async ({
+  source,
+  productExternalId,
+  packageId,
+}) => {
+  try {
+    if (source === 'brand1card') {
+      const token =
+        process.env.BRAND1CARD_API_TOKEN ||
+        '3cf13f069cf8786bc75ed75794641e9cf34e467f6fe6ed892a9ff227941ea0b8';
+      const res = await fetch(
+        `https://api.brandcard-edge.com/client/api/products?products_id=${encodeURIComponent(productExternalId || packageId || '')}`,
+        {
+          headers: {
+            'api-token': token,
+            Accept: 'application/json',
+            'User-Agent':
+              'Mozilla/5.0 (Windows NT 10.0; Win64; 64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+          },
+          signal: AbortSignal.timeout(15000),
+        }
+      );
+      let items = [];
+      if (res.ok) {
+        const json = await res.json();
+        items = Array.isArray(json) ? json : (json?.data || []);
+      }
+
+      if (!Array.isArray(items) || items.length === 0) {
+        const fullRes = await fetch(
+          'https://api.brandcard-edge.com/client/api/products',
+          {
+            headers: {
+              'api-token': token,
+              Accept: 'application/json',
+              'User-Agent':
+                'Mozilla/5.0 (Windows NT 10.0; Win64; 64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+            },
+            signal: AbortSignal.timeout(15000),
+          }
+        );
+        if (!fullRes.ok) return null;
+        const fullJson = await fullRes.json();
+        items = Array.isArray(fullJson) ? fullJson : (fullJson?.data || []);
+      }
+      if (!Array.isArray(items) || items.length === 0) return null;
+
+      const wanted = String(packageId || '').trim();
+      const matched =
+        items.find((item) => wanted && String(item?.id ?? '') === wanted) ||
+        items.find((item) => String(item?.id ?? '') === String(productExternalId || '')) ||
+        items[0];
+      const cost = Number(matched?.price);
+      return cost > 0 ? cost : null;
+    }
+
+    if (source === 'roya_usd' || source === 'sw_games' || source === 'roya_syp') {
+      const isSyp = source === 'roya_syp';
+      const token = isSyp
+        ? (process.env.SW_GAMES_SYP_TOKEN || 'yzhm54xr2dh6778klm34c5y21')
+        : (process.env.SW_GAMES_TOKEN || process.env.SW_GAMES_USD_TOKEN || 'i1zz8ajhxca9419asucqcmj6z6');
+      const res = await fetch('https://sw-games.net/api/fastapi/products', {
+        headers: {
+          apiToken: token,
+          Accept: 'application/json',
+          'User-Agent':
+            'Mozilla/5.0 (Windows NT 10.0; Win64; 64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36',
+        },
+        signal: AbortSignal.timeout(15000),
+      });
+      if (!res.ok) return null;
+      const json = await res.json();
+      const items = json?.data?.products || [];
+      if (!Array.isArray(items) || items.length === 0) return null;
+
+      const wanted = String(packageId || '').trim();
+      const matched =
+        items.find((item) => wanted && String(item?.id ?? '') === wanted) ||
+        items.find((item) => String(item?.id ?? '') === String(productExternalId || '')) ||
+        null;
+      const cost = Number(matched?.price);
+      return cost > 0 ? cost : null;
+    }
+  } catch (error) {
+    console.warn('[LIVE PROVIDER PRICE] Lookup failed:', error.message);
+  }
+  return null;
+};
+
 export const executePurchase = async ({
   userId,
   productId,
@@ -229,6 +318,22 @@ export const executePurchase = async ({
     // The authoritative provider source
     source = product?.source || packageProduct?.source || activeItem?.source || 'custom';
 
+    const authoritativeLiveCost = await fetchLiveProviderUnitCost({
+      source,
+      productExternalId: product?.externalId || activeItem?.externalId,
+      packageId: packageProduct?.externalId || packageId || null,
+    });
+
+    if (
+      ['roya_usd', 'roya_syp', 'sw_games', 'brand1card'].includes(source) &&
+      authoritativeLiveCost === null
+    ) {
+      throw new ApiError(
+        'تعذر التحقق من السعر الحالي لدى مزود الدفع. لم يتم خصم أي مبلغ، يرجى المحاولة بعد قليل',
+        HTTP_STATUS.SERVICE_UNAVAILABLE || 503
+      );
+    }
+
     // 1.05 Anti-duplicate order check within 60 seconds (cooldown across DB - ignore failed orders)
     const oneMinuteAgo = new Date(Date.now() - 60 * 1000);
     const targetProductId = product?._id || activeItem?._id || (mongoose.isValidObjectId(productId) ? productId : null);
@@ -356,13 +461,15 @@ export const executePurchase = async ({
 
     let baseCost = isCustom
       ? Number(activeItem?.originalPrice ?? product?.originalPrice ?? 0)
-      : (activeItem?.originalPrice && activeItem.originalPrice > 0
-        ? activeItem.originalPrice
-        : activeItem?.sellingPrice && activeItem.sellingPrice > 0
-          ? activeItem.sellingPrice
-          : activeItem?.price && activeItem.price > 0
-            ? activeItem.price
-            : (incomingClientPrice > 0 ? incomingClientPrice : 0));
+      : (authoritativeLiveCost !== null
+        ? authoritativeLiveCost
+        : (activeItem?.originalPrice && activeItem.originalPrice > 0
+          ? activeItem.originalPrice
+          : activeItem?.sellingPrice && activeItem.sellingPrice > 0
+            ? activeItem.sellingPrice
+            : activeItem?.price && activeItem.price > 0
+              ? activeItem.price
+              : (incomingClientPrice > 0 ? incomingClientPrice : 0)));
 
     if (isCustom && !hasExplicitCustomCost && baseCost <= 0) {
       if (profitPercentage > 0 && regularSellingPrice > 0) {
